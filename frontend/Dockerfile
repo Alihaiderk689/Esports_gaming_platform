@@ -1,4 +1,8 @@
-FROM node:20-alpine AS build
+# Kept in step with .github/workflows/ci.yml's node-version so the image is built
+# on the same major CI validates. 20 could still build the bundle, but the test
+# toolchain (jsdom@30 / undici) cannot run on it, and having CI and the image on
+# different majors means CI validates something the image never builds.
+FROM node:24-alpine AS build
 WORKDIR /app
 
 COPY package.json package-lock.json ./

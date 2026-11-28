@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { Loader2, Plus } from "lucide-react";
 import { api } from "@/lib/api";
+import { useAuth } from "@/lib/appauth";
 import TournamentCard from "@/components/tournaments/TournamentCard";
 
 export default function Tournaments() {
@@ -9,7 +10,10 @@ export default function Tournaments() {
   const [myTournamentIds, setMyTournamentIds] = useState(new Set());
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
-  const [isApprovedOrganizer, setIsApprovedOrganizer] = useState(false);
+  const { user } = useAuth();
+  // This page is public, so the old unconditional /api/organizer/status/ call
+  // also fired for logged-out visitors and came back 401.
+  const isApprovedOrganizer = user?.organizer_status === "approved";
 
   useEffect(() => {
     api
@@ -17,10 +21,6 @@ export default function Tournaments() {
       .then(setTournaments)
       .catch((e) => setError(e.message || "Failed to load tournaments."))
       .finally(() => setLoading(false));
-    api
-      .get("/api/organizer/status/")
-      .then((data) => setIsApprovedOrganizer(data.status === "approved"))
-      .catch(() => setIsApprovedOrganizer(false));
   }, []);
 
   useEffect(() => {

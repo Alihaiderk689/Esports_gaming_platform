@@ -1,7 +1,7 @@
 ---
 feature: auth
 status: stable
-last_updated: 2026-08-30
+last_updated: 2026-11-28
 backend_paths:
   - backend/core/
 frontend_paths:
@@ -36,6 +36,8 @@ Everything under `core.User` (custom model, email as `USERNAME_FIELD`, no `usern
 
 **Tokens**: access 1h, refresh 7d, rotated on use + blacklisted after rotation (`ROTATE_REFRESH_TOKENS`/`BLACKLIST_AFTER_ROTATION`). `core/tokens.py:revoke_all_sessions(user)` blacklists every outstanding refresh token — called on password change/reset, and self-service via `POST /api/auth/logout-all/` (`LogoutAllSessionsView`). Live access tokens aren't individually revoked, just expire within the hour. `SECRET_KEY` and `JWT_SECRET_KEY` are two separate required secrets, no code fallback — app refuses to boot if either is unset.
 
+**`ProfileSerializer` carries `organizer_status`** (`'pending'`/`'approved'`/`'rejected'`, or `null` for anyone who never applied) — the payload of `/api/auth/me/` and of the login/google-login responses. It exists so the frontend can answer "is this user an organizer?" from the session it already holds; before it, the only way to ask was `GET /api/organizer/status/`, which answers "no" with a **404 by design**, so five frontend call sites probed it on nearly every navigation and every ordinary player collected a browser-logged 404 per page load (no client-side `catch` can suppress that console entry). Implemented with `getattr(obj, 'organizer_profile', None)` — safe on a reverse one-to-one because Django's `RelatedObjectDoesNotExist` subclasses `AttributeError`, and it keeps `core` from importing `organizer` (which depends on `core`, not the reverse). **Costs one extra query per call, which is only acceptable because `ProfileSerializer` is never used for a list** — if that ever changes, `select_related('organizer_profile')` the queryset.
+
 **Password hashing**: BCryptSHA256 primary, PBKDF2 fallback verifier (`AUTH_PASSWORD_HASHERS`) — don't reorder without a migration plan. Policy enforced by `core/validators.py:StrongPasswordValidator` (upper/lower/digit/special) plus Django's stock validators, 128-char max.
 
 **Admin user management** (`AdminUserDetailView`) — staff-gated (`is_staff`, not `is_superuser` — see admin-review-disputes.md for the authorization nuance). Granting/revoking `is_staff`/`is_active` requires the *acting admin's own current password* re-entered in the request body (`check_password`), and blocks an admin from removing their own `is_staff`/`is_active`. Every such change is logged to both `AuditLog` and `core/security_events.py`.
@@ -57,5 +59,6 @@ See `docs/EDGE_CASES.md`'s "Registration & email-OTP verification" and "Google O
 
 ## Change log
 
+- 2026-11-28 — Added `organizer_status` to `ProfileSerializer` (additive; no test asserted the key set, and the serializer is single-object only). Motivated by a QA-crawler finding: 24 failing requests per crawl to `/api/organizer/status/`, which is 404-by-design. See organizer.md and frontend-infra.md for the five call sites that now read the session instead.
 - 2026-08-30 — Production-hardening pass: migrated the refresh token from `localStorage` to an httpOnly cookie (`core/cookies.py`, `CookieTokenRefreshView` replacing SimpleJWT's stock `TokenRefreshView` at `/api/auth/token/refresh/`), and the access token from `localStorage` to an in-memory-only JS variable (`frontend/src/lib/api.js`). `LoginView`/`GoogleLoginView`/`LogoutView`/`LogoutAllSessionsView` all updated to set/clear the cookie instead of reading/returning `refresh` in the JSON body. Requires `CORS_ALLOW_CREDENTIALS = True` (was `False`) — see frontend-infra.md and `docs/SECURITY.md#jwt`. Also fixed two OTP-resend handlers (`auth.jsx`, `verifyemail.jsx`) that swallowed a failed resend silently (the latter falsely claimed success). See `docs/SECURITY.md#jwt` for the accepted residual CSRF-rotation risk this migration introduces.
 - 2026-08-28 — Initial memory file seeded from `CLAUDE.md` + `docs/SECURITY.md`/`ARCHITECTURE.md`/`EDGE_CASES.md`. No code changes made.

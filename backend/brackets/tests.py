@@ -17,7 +17,7 @@ from rest_framework import status
 from rest_framework.exceptions import ValidationError as DRFValidationError
 from rest_framework.test import APITestCase
 
-from brackets.models import Bracket, Match
+from brackets.models import Bracket, Match, MatchResultReport
 from brackets.services import (
     GUARANTEED_GAMES,
     _min_real_games_before,
@@ -42,7 +42,7 @@ from brackets.services import (
     forfeit_match,
     override_match_result,
 )
-from core.models import AdminReviewRequest
+from core.models import AdminReviewRequest, Dispute
 from games.models import Game
 from organizer.models import Organizer
 from tourny_regist.lifecycle import disqualify_registration
@@ -1566,6 +1566,10 @@ class LockOrderAuditTests(SimpleTestCase):
         '_downstream_reachable': 'Match',
         'complete_match': 'Match',
         'override_match_result': 'Match',
+        # Tournament (via _lock_tournament) then Match, before any read — same
+        # ordering as complete_match, which it then calls with both locks already
+        # held (re-locking in the same transaction is a no-op).
+        'report_match_result': 'Match',
     }
 
     def _lock_sites(self):
@@ -2324,3 +2328,265 @@ class DisqualificationForfeitsBracketMatchesTests(BracketTestMixin, APITestCase)
         disqualify_registration(loser_registration, self.organizer_user, 'after the fact')
         match.refresh_from_db()
         self.assertFalse(match.is_forfeit)
+
+
+class MatchResultReportTests(BracketTestMixin, APITestCase):
+    """Player-reported results: two agreeing claims settle a match, two conflicting
+    ones raise a dispute and settle nothing. See services.report_match_result."""
+
+    def _ready_match(self, tournament, bracket):
+        return Match.objects.get(bracket=bracket, round_number=1, position=0)
+
+    def _report(self, match, reporter, winner, score=''):
+        self.client.force_authenticate(user=reporter)
+        payload = {'winner': winner.pk}
+        if score:
+            payload['score'] = score
+        return self.client.post(f'/api/matches/{match.pk}/report/', payload, format='json')
+
+    def test_single_report_waits_for_the_opponent(self):
+        tournament, players = self._tournament(4)
+        bracket = generate_bracket(tournament)
+        match = self._ready_match(tournament, bracket)
+
+        resp = self._report(match, match.player1, match.player1, score='2-0')
+
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(resp.data['outcome'], services.ReportOutcome.AWAITING_OPPONENT)
+        self.assertIsNone(resp.data['opponent_report'])
+        match.refresh_from_db()
+        self.assertEqual(match.status, Match.Status.READY)
+        self.assertIsNone(match.winner_id)
+
+    def test_agreeing_reports_complete_the_match_and_advance_the_winner(self):
+        tournament, players = self._tournament(4)
+        bracket = generate_bracket(tournament)
+        match = self._ready_match(tournament, bracket)
+        winner, loser = match.player1, match.player2
+
+        self._report(match, winner, winner, score='2-0')
+        resp = self._report(match, loser, winner)
+
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(resp.data['outcome'], services.ReportOutcome.CONFIRMED)
+        match.refresh_from_db()
+        self.assertEqual(match.status, Match.Status.COMPLETED)
+        self.assertEqual(match.winner_id, winner.pk)
+        # The confirming report omitted the score, so the one already on record stands
+        # rather than being blanked out.
+        self.assertEqual(match.score, '2-0')
+        # Completion went through complete_match, so the winner is in the next match.
+        next_match = Match.objects.get(pk=match.next_match_id)
+        self.assertIn(winner.pk, (next_match.player1_id, next_match.player2_id))
+
+    def test_conflicting_reports_file_a_dispute_and_leave_the_result_alone(self):
+        tournament, players = self._tournament(4)
+        bracket = generate_bracket(tournament)
+        match = self._ready_match(tournament, bracket)
+        p1, p2 = match.player1, match.player2
+
+        self._report(match, p1, p1, score='2-0')
+        resp = self._report(match, p2, p2, score='2-1')
+
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(resp.data['outcome'], services.ReportOutcome.CONFLICT)
+        self.assertIsNotNone(resp.data['dispute'])
+
+        match.refresh_from_db()
+        self.assertEqual(match.status, Match.Status.READY)
+        self.assertIsNone(match.winner_id)
+
+        dispute = Dispute.objects.get(
+            content_type=ContentType.objects.get_for_model(Match), object_id=match.pk,
+        )
+        self.assertEqual(dispute.status, Dispute.Status.OPEN)
+        self.assertEqual(dispute.filed_by_id, p2.pk)
+        # Both claims are stated, so the organizer can rule without chasing either
+        # player — and nobody reads it as a one-sided complaint.
+        self.assertIn('2-0', dispute.description)
+        self.assertIn('2-1', dispute.description)
+
+    def test_a_contested_match_refuses_further_reports(self):
+        tournament, players = self._tournament(4)
+        bracket = generate_bracket(tournament)
+        match = self._ready_match(tournament, bracket)
+        p1, p2 = match.player1, match.player2
+
+        self._report(match, p1, p1)
+        self._report(match, p2, p2)
+
+        # Even capitulating to the opponent's claim is refused: the organizer is
+        # already ruling on a dispute whose subject would otherwise change underneath.
+        resp = self._report(match, p1, p2)
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+        match.refresh_from_db()
+        self.assertEqual(match.status, Match.Status.READY)
+        self.assertEqual(Dispute.objects.count(), 1)
+
+    def test_a_player_may_correct_their_own_report_until_the_opponent_files_one(self):
+        tournament, players = self._tournament(4)
+        bracket = generate_bracket(tournament)
+        match = self._ready_match(tournament, bracket)
+        p1, p2 = match.player1, match.player2
+
+        self._report(match, p1, p1)
+        resp = self._report(match, p1, p2, score='0-2')
+
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(resp.data['outcome'], services.ReportOutcome.AWAITING_OPPONENT)
+        self.assertEqual(MatchResultReport.objects.filter(match=match).count(), 1)
+        report = MatchResultReport.objects.get(match=match)
+        self.assertEqual(report.reported_winner_id, p2.pk)
+        self.assertEqual(report.score, '0-2')
+        match.refresh_from_db()
+        self.assertEqual(match.status, Match.Status.READY)
+
+    def test_agreeing_reports_finalize_the_champion_on_the_deciding_match(self):
+        tournament, players = self._tournament(2)
+        bracket = generate_bracket(tournament)
+        match = Match.objects.get(bracket=bracket)
+        winner = match.player1
+
+        self._report(match, winner, winner)
+        self._report(match, match.player2, winner)
+
+        tournament.refresh_from_db()
+        self.assertEqual(tournament.champion_id, winner.pk)
+
+    def test_non_participant_cannot_report(self):
+        tournament, players = self._tournament(4)
+        bracket = generate_bracket(tournament)
+        match = self._ready_match(tournament, bracket)
+        other_match = Match.objects.get(bracket=bracket, round_number=1, position=1)
+
+        resp = self._report(match, other_match.player1, match.player1)
+        self.assertEqual(resp.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertFalse(MatchResultReport.objects.exists())
+
+    def test_organizer_is_pointed_at_the_authoritative_result_endpoint(self):
+        tournament, players = self._tournament(4)
+        bracket = generate_bracket(tournament)
+        match = self._ready_match(tournament, bracket)
+
+        resp = self._report(match, self.organizer_user, match.player1)
+        self.assertEqual(resp.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertIn('result', str(resp.data).lower())
+
+    def test_cannot_report_a_player_who_is_not_in_the_match(self):
+        tournament, players = self._tournament(4)
+        bracket = generate_bracket(tournament)
+        match = self._ready_match(tournament, bracket)
+        outsider = Match.objects.get(bracket=bracket, round_number=1, position=1).player1
+
+        resp = self._report(match, match.player1, outsider)
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_cannot_report_an_already_completed_match(self):
+        tournament, players = self._tournament(4)
+        bracket = generate_bracket(tournament)
+        match = self._ready_match(tournament, bracket)
+        complete_match(match, match.player1)
+
+        resp = self._report(match, match.player1, match.player1)
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_cannot_report_a_match_that_is_not_ready_yet(self):
+        # A round-2 match with one slot filled is PENDING, not READY — the player who
+        # won their way into it has no opponent to have played.
+        tournament, players = self._tournament(4)
+        bracket = generate_bracket(tournament)
+        first = self._ready_match(tournament, bracket)
+        complete_match(first, first.player1)
+        pending = Match.objects.get(pk=first.next_match_id)
+        self.assertEqual(pending.status, Match.Status.PENDING)
+
+        resp = self._report(pending, first.player1, first.player1)
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_disqualified_reporter_cannot_report(self):
+        tournament, players = self._tournament(4)
+        bracket = generate_bracket(tournament)
+        match = self._ready_match(tournament, bracket)
+        # Set the status directly: going through disqualify_registration would
+        # auto-forfeit this very match, which is the case already covered by
+        # DisqualificationForfeitsBracketMatchesTests. What's under test here is a
+        # registration that turned terminal while a *later* match stayed live.
+        Registration.objects.filter(tournament=tournament, player=match.player1).update(
+            status=Registration.Status.DISQUALIFIED,
+        )
+
+        resp = self._report(match, match.player1, match.player1)
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertFalse(MatchResultReport.objects.exists())
+
+    def test_cannot_report_a_disqualified_opponent_as_the_winner(self):
+        tournament, players = self._tournament(4)
+        bracket = generate_bracket(tournament)
+        match = self._ready_match(tournament, bracket)
+        Registration.objects.filter(tournament=tournament, player=match.player2).update(
+            status=Registration.Status.CANCELLED,
+        )
+
+        resp = self._report(match, match.player1, match.player2)
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_cancelled_tournament_refuses_reports(self):
+        tournament, players = self._tournament(4)
+        bracket = generate_bracket(tournament)
+        match = self._ready_match(tournament, bracket)
+        Tournament.objects.filter(pk=tournament.pk).update(status=Tournament.Status.CANCELLED)
+
+        resp = self._report(match, match.player1, match.player1)
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_reporting_requires_authentication(self):
+        tournament, players = self._tournament(4)
+        bracket = generate_bracket(tournament)
+        match = self._ready_match(tournament, bracket)
+        self.client.force_authenticate(user=None)
+        resp = self.client.post(f'/api/matches/{match.pk}/report/', {'winner': match.player1_id}, format='json')
+        self.assertEqual(resp.status_code, status.HTTP_401_UNAUTHORIZED)
+
+    def test_participants_and_organizer_can_read_a_matchs_reports_but_outsiders_cannot(self):
+        tournament, players = self._tournament(4)
+        bracket = generate_bracket(tournament)
+        match = self._ready_match(tournament, bracket)
+        self._report(match, match.player1, match.player1, score='2-0')
+
+        for reader in (match.player1, match.player2, self.organizer_user):
+            self.client.force_authenticate(user=reader)
+            resp = self.client.get(f'/api/matches/{match.pk}/report/')
+            self.assertEqual(resp.status_code, status.HTTP_200_OK, msg=f'reader={reader.email}')
+            self.assertEqual(len(resp.data), 1)
+
+        outsider = Match.objects.get(bracket=bracket, round_number=1, position=1).player1
+        self.client.force_authenticate(user=outsider)
+        resp = self.client.get(f'/api/matches/{match.pk}/report/')
+        self.assertEqual(resp.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_tournament_report_list_is_scoped_to_the_requesters_own_matches(self):
+        tournament, players = self._tournament(4)
+        bracket = generate_bracket(tournament)
+        first = Match.objects.get(bracket=bracket, round_number=1, position=0)
+        second = Match.objects.get(bracket=bracket, round_number=1, position=1)
+        self._report(first, first.player1, first.player1)
+        self._report(second, second.player1, second.player1)
+
+        self.client.force_authenticate(user=first.player1)
+        own = self.client.get(f'/api/tournaments/{tournament.pk}/result-reports/')
+        self.assertEqual(own.status_code, status.HTTP_200_OK)
+        self.assertEqual([r['match'] for r in own.data], [first.pk])
+
+        self.client.force_authenticate(user=self.organizer_user)
+        all_reports = self.client.get(f'/api/tournaments/{tournament.pk}/result-reports/')
+        self.assertEqual(all_reports.status_code, status.HTTP_200_OK)
+        self.assertEqual({r['match'] for r in all_reports.data}, {first.pk, second.pk})
+
+    def test_report_payloads_never_expose_a_players_email(self):
+        # Same rule as brackets.serializers.display_name: a report is readable by the
+        # opposing player, who has no business learning their email address.
+        tournament, players = self._tournament(4)
+        bracket = generate_bracket(tournament)
+        match = self._ready_match(tournament, bracket)
+        resp = self._report(match, match.player1, match.player1)
+        self.assertNotIn(match.player1.email, str(resp.data))

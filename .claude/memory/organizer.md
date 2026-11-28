@@ -1,7 +1,7 @@
 ---
 feature: organizer
 status: stable
-last_updated: 2026-08-30
+last_updated: 2026-11-28
 backend_paths:
   - backend/organizer/
 frontend_paths:
@@ -32,11 +32,13 @@ CNIC/company documents go through `core/storage.py:CloudinarySignedStorage` — 
 ## Invariants & gotchas
 
 - `_get_organizer(user)` always derives the organizer from `request.user`, never a URL parameter — structurally impossible to address another user's organizer profile through this app's endpoints.
+- **`GET /api/organizer/status/` answers "not an organizer" with a 404, and that is intentional** — `_get_organizer` raises `NotFound`, `organizer/tests.py:test_status_before_registration_is_404` pins it, and seven views share the helper. Do **not** soften it to a 200: instead, ask `user.organizer_status` from `/api/auth/me/` (see auth.md). The frontend used to probe this endpoint from `navbar.jsx`, `organizerroute.jsx`, `routeAfterLogin.js`, `tournaments.jsx` and `about.jsx` — on nearly every navigation, and in `tournaments.jsx`'s case even while logged out (a 401). All five now read the session field. The one remaining deliberate probe is `pages/organizer.jsx`'s own `load()`, where a 404 *is* the "you haven't applied yet" signal that drives `setProfile(null)`.
 - No `permissions.py` in this app — ownership checks are inline in view bodies rather than a dedicated permission class.
 - Admin approval/rejection here doesn't go through the `NeedsAdminReview`/`AdminReviewRequest` escalation pattern (that pattern is for *dangerous self-service actions*, not first-time applications) — see admin-review-disputes.md for where that pattern actually applies.
 - `AdminOrganizerListView` now paginates (`core.pagination.StandardResultsPagination`, 20/page, `{count, next, previous, results}` instead of a bare array) — `adminorganizers.jsx` reads `data.results` and drives simple prev/next controls off `data.next`/`data.previous`.
 
 ## Change log
 
+- 2026-11-28 — No backend change here. Documented the 404-by-design contract above after a QA-crawler run surfaced 24 failing `/api/organizer/status/` requests per crawl; the fix went into `core.serializers.ProfileSerializer` (`organizer_status`) and the five frontend callers, not into this app.
 - 2026-08-30 — Production-hardening pass: added pagination to `AdminOrganizerListView`/`adminorganizers.jsx`.
 - 2026-08-28 — Initial memory file seeded from `CLAUDE.md` + `docs/ARCHITECTURE.md`/`EDGE_CASES.md`. No code changes made.

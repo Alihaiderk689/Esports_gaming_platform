@@ -1,7 +1,7 @@
 ---
 feature: brackets
 status: stable
-last_updated: 2026-08-30
+last_updated: 2026-11-28
 backend_paths:
   - backend/brackets/
 frontend_paths:
@@ -33,11 +33,32 @@ All formats pull players from `tournament.registrations.filter(checked_in=True)`
 
 `complete_match(match, winner, score)` is the single place that advances winners/losers into whatever `next_match`/`loser_next_match` pointers reference. **Any new bracket format must still terminate in matches wired through these same pointers.** `standings(tournament, players=None)` ranks by completed-match win count, ties broken by registration order.
 
+## Player-reported results (`MatchResultReport` + `report_match_result`)
+
+Two players can settle an ordinary match between themselves instead of every result waiting on the organizer. `MatchResultReport` (one row per reporter per match, unique-constrained) holds each side's claim; `services.report_match_result(match, reporter, reported_winner, score)` returns `(outcome, report, opponent_report, dispute)` with exactly three outcomes (`ReportOutcome`):
+
+- **`AWAITING_OPPONENT`** — stored, match stays `READY`.
+- **`CONFIRMED`** — both claims name the same winner → the match is completed **through `complete_match`**, so advancement, locking and champion finalisation are the same code path an organizer-entered result takes. Only the *winner* has to match; scores are free text ("2-1" vs "2 - 1" isn't a disagreement), and the confirming reporter's score falls back to the opponent's when blank so a confirmation can't blank out a score already on record.
+- **`CONFLICT`** — the claims disagree → a `core.models.Dispute` is filed against the `Match` and **nothing about the result changes**. `filed_by` is the second reporter (whose submission raised the objection), not null: it keeps the dispute visible through the existing self-service paths, and `DisputeSerializer` would simply omit a null filer's field. The description states both claims so it doesn't read as one-sided.
+
+Endpoints: `POST/GET /api/matches/<pk>/report/` (`MatchResultReportView`) and `GET /api/tournaments/<pk>/result-reports/` (`TournamentResultReportsView`, one request for the whole bracket page rather than one per match; staff/organizer see all, a participant sees their own matches', a spectator gets an empty list).
+
+**Invariants worth knowing before touching this:**
+- **Participants only, never staff/the organizer** — they have `MatchResultView`, which writes the result authoritatively. A staff POST here gets a `403` pointing at that endpoint, deliberately rather than creating a second, weaker way to do the same thing.
+- **Once two claims disagree the match is frozen to further self-reporting**, including the reporter capitulating to the opponent's claim. Otherwise the loser of a dispute could quietly "resolve" it after the organizer had started ruling, changing the dispute's subject underneath it. A player *may* freely correct their own claim until the opponent files one (`update_or_create`, not a second row).
+- Contested state is **derived from the two reports**, not from looking up an open Dispute — so an unrelated conduct dispute on the same match doesn't block reporting a score.
+- Reports are **not** in `MatchSerializer`: that serializer is public to any authenticated user once the tournament is published and carries no request context to branch on. Report payloads also never fall back to an email address (same PII rule as `display_name`), since the opposing player reads them.
+- A reporter (or reported winner) whose registration turned `DISQUALIFIED`/`CANCELLED` is refused — reachable, not defensive: disqualification only auto-forfeits the one match the player was live in, so a *later* match of theirs can still be sitting `READY`.
+- Only `CANCELLED`/`REJECTED` tournaments are refused, **not** "anything but `APPROVED`" — nothing in generation requires `APPROVED` and the existing tests generate brackets on `PENDING` tournaments, so demanding it would strand those players.
+- `reset_bracket` deletes matches, so reports CASCADE away with them — there's no stale-report problem after a reset.
+
 ## The lock-ordering rule (load-bearing — read before touching `select_for_update()` here)
 
 **Total lock order: Tournament, then Bracket, then Match.** Enforced by more than convention: `LockOrderAuditTests` (`brackets/tests.py`) statically parses `services.py`'s AST and fails the suite if a new `select_for_update()` appears that isn't accounted for in this ordering.
 
 Why it exists: match completion naturally wants to lock the match then the tournament (M→T); bracket generation naturally locks the tournament then completes newly-created bye matches (T→M) — an inversion. `complete_match` takes the tournament lock *first* to resolve it, and every entry point follows suit. `_lock_tournament` is the only way this module takes a tournament lock — **adding a new multi-lock path starts from it, never a second parallel locking scheme.**
+
+`report_match_result` is the newest entry point and follows the same shape: Tournament (via `_lock_tournament`) then Match, *before any read*, so its status checks can't be overtaken by a concurrent organizer submission and `complete_match` re-locking the same rows inside it is a no-op. It has its own `APPROVED_SITES` entry in `LockOrderAuditTests`.
 
 If you only need to lock a single `Tournament` row alone (not coordinating with a `Bracket`/`Match` lock), a local `select_for_update()` in `tourny_regist/views.py` is fine and doesn't need to interact with this ordering — three such isolated single-row locks already exist there (team join by invite code, registration-capacity check, admin-review double-decide guard).
 
@@ -57,5 +78,7 @@ If you only need to lock a single `Tournament` row alone (not coordinating with 
 
 ## Change log
 
+- 2026-11-28 — `bracketpage.jsx`: un-chained the `result-reports/` fetch from inside `loadBracket()`'s `.then()`. All three initial requests (tournament, bracket, reports) now start in the same tick — measured at 1ms spread, with the reports request overlapping the bracket response. The reports endpoint is keyed by match id and scopes itself server-side, so it never needed the bracket's response; chaining it just bought a serialised round trip. Side effect worth knowing: pre-fix, a tournament whose bracket 404s fetched reports **not at all** (the call sat in the success path only) — harmless, since a tournament with no bracket has no reports, but it meant the parallel case was the only one ever exercised. `reportMatchResult` now refreshes both in parallel too.
+- 2026-11-28 — **Added player-reported match results** (new feature; previously every result waited on the organizer, who was the only one who could submit one). New `MatchResultReport` model + migration `0006_matchresultreport_and_more`, `services.report_match_result`/`ReportOutcome`/`_report_label`/`_active_participant_block_reason`, `MatchResultReportSerializer`/`MatchResultReportCreateSerializer`, `MatchResultReportView`/`TournamentResultReportsView` and their two routes, plus a `report_match_result` entry in `LockOrderAuditTests.APPROVED_SITES`. `MatchResultView`, `complete_match`, `override_match_result` and `forfeit_match` are all **unchanged** — reporting routes into `complete_match` rather than reimplementing completion, and the organizer's authoritative path is untouched. Frontend: `ParticipantReportPanel` in `bracketpage.jsx`, fed by a new `MatchReportsContext` (context, not props — `MatchCard` is rendered from five places in that file, so threading two more props through each would be noise) and the one-request-per-page `result-reports/` fetch. See the section above for the invariants; the non-obvious one is the deliberate freeze on further reports once two claims disagree. Tests: `brackets/tests.py:MatchResultReportTests` (18).
 - 2026-08-30 — Production-hardening pass: added `brackets/permissions.py:IsPublicOrTournamentStakeholder` and wired it into `TournamentBracketView.get`/`TournamentMatchesView`/`MatchDetailView` (previously no object-level check ran at all on these — any authenticated user could view any tournament's bracket regardless of publish status). Also fixed `generate_group_playoff_bracket`'s unvalidated `num_groups` (malformed input → 500 before, → 400 now). The concurrent-bracket-generation race was investigated and found already correctly handled (see Invariants above) — no code change there, just confirmed via the existing `ConcurrentGenerationTests`.
 - 2026-08-28 — Initial memory file seeded from `CLAUDE.md` + `docs/ARCHITECTURE.md`/`EDGE_CASES.md`. No code changes made.

@@ -1,7 +1,28 @@
 // Central API client for the Esports Pakistan Django backend.
-// Set VITE_API_URL in your env; defaults to a placeholder base.
-
-const API_BASE_URL = import.meta.env.VITE_API_URL || "http://localhost:8000";
+//
+// Base-URL resolution, and why each branch exists:
+//   1. VITE_API_URL when set and non-empty — Vercel/production builds, and local
+//      dev via frontend/.env (http://localhost:8002, which is where
+//      backend/core/apps.py patches `runserver`'s default port to).
+//   2. Blank in a production build -> the page's own origin. This is the
+//      `docker compose` case: frontend/Dockerfile declares `ARG VITE_API_URL=`
+//      and docker-compose.yml passes `${VITE_API_URL:-}`, so the variable is an
+//      empty string at build time *by design* — nginx (frontend/nginx.conf)
+//      proxies /api/ to the backend container on the same origin, which is what
+//      the root .env.example's "Leave blank" comment is describing. The previous
+//      `|| "http://localhost:8000"` fallback instead pointed every browser in
+//      that deployment at localhost:8000 — i.e. at whatever happened to be
+//      running on the *viewer's* own machine, not the server's.
+//   3. Blank in dev -> the local Django default, so `npm run dev` works with no
+//      frontend/.env at all.
+//
+// Resolved to an absolute origin rather than left as '' because two call sites
+// below build `new URL(API_BASE_URL + path)`, and new URL() throws on a relative
+// string. Same-origin is covered by the CSP's `connect-src 'self'` either way.
+const configuredApiBase = (import.meta.env.VITE_API_URL || "").trim().replace(/\/+$/, "");
+const sameOriginBase = typeof window !== "undefined" ? window.location.origin : "";
+const API_BASE_URL =
+  configuredApiBase || (import.meta.env.DEV ? "http://localhost:8002" : sameOriginBase);
 
 // The access token lives in memory only (never localStorage/sessionStorage)
 // so an XSS payload can't read it off disk — it's gone on a full page

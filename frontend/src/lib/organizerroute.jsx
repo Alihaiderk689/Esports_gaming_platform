@@ -1,7 +1,5 @@
-import { useEffect, useState } from "react";
 import { Navigate, Outlet } from "react-router-dom";
 import { useAuth } from "./appauth";
-import { api } from "./api";
 
 // `requireOrganizer` skips the is_staff bypass below — use it for actions that
 // require an actual Organizer profile (e.g. creating a tournament, which the
@@ -10,27 +8,16 @@ import { api } from "./api";
 // a 403 on submit.
 export default function OrganizerOrAdminRoute({ requireOrganizer = false, redirectTo = "/tournaments" }) {
   const { user, loading } = useAuth();
-  const [checking, setChecking] = useState(true);
-  const [allowed, setAllowed] = useState(false);
 
-  useEffect(() => {
-    if (loading || !user) {
-      setChecking(false);
-      return;
-    }
-    if (user.is_staff && !requireOrganizer) {
-      setAllowed(true);
-      setChecking(false);
-      return;
-    }
-    api
-      .get("/api/organizer/status/")
-      .then((data) => setAllowed(data.status === "approved"))
-      .catch(() => setAllowed(false))
-      .finally(() => setChecking(false));
-  }, [user, loading, requireOrganizer]);
+  // Resolved from the session instead of a per-navigation request to
+  // /api/organizer/status/ (which answers "no" with a 404, so every non-organizer
+  // hitting a guarded route logged a console error). As a side effect the guard no
+  // longer flashes its spinner while a request is in flight.
+  const allowed = Boolean(
+    user && ((user.is_staff && !requireOrganizer) || user.organizer_status === "approved"),
+  );
 
-  if (loading || checking) {
+  if (loading) {
     return (
       <div className="fixed inset-0 grid place-items-center bg-background">
         <div className="w-10 h-10 border-2 border-primary/30 border-t-primary rounded-full animate-spin" />

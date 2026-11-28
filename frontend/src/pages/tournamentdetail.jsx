@@ -810,6 +810,77 @@ function TeamRosterPanel({ tournamentId, isStaff }) {
   );
 }
 
+function SelfCheckInPanel({ registration, tournament, onUpdated }) {
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+
+  // Whether check-in is possible, and why not, is decided by the backend
+  // (RegistrationSerializer.can_self_check_in / can_self_check_out /
+  // self_check_in_blocked_reason). Deliberately not re-derived from
+  // check_in_start/check_in_end here: the window, the bracket-exists freeze and the
+  // registration-status rules are one rule set, and the last time this page kept its
+  // own copy of part of it the two drifted (see src/lib/registrationStatus.js).
+  const checkedIn = registration.checked_in;
+  const canCheckIn = registration.can_self_check_in;
+  const canCheckOut = registration.can_self_check_out;
+  const blockedReason = registration.self_check_in_blocked_reason;
+  const hasWindow = Boolean(tournament.check_in_start || tournament.check_in_end);
+
+  if (!checkedIn && !canCheckIn && !hasWindow) return null;
+
+  const submit = async (nextCheckedIn) => {
+    setSaving(true);
+    setError("");
+    try {
+      const updated = await api.patch(`/api/registrations/${registration.id}/self-check-in/`, {
+        checked_in: nextCheckedIn,
+      });
+      onUpdated(updated);
+      toast({ title: nextCheckedIn ? "You're checked in" : "Check-in undone" });
+    } catch (e) {
+      setError(e.message || "Could not update your check-in.");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const windowLabel = [
+    tournament.check_in_start && `opens ${new Date(tournament.check_in_start).toLocaleString()}`,
+    tournament.check_in_end && `closes ${new Date(tournament.check_in_end).toLocaleString()}`,
+  ].filter(Boolean).join(" · ");
+
+  return (
+    <div className={`mt-4 p-4 rounded-xl border flex flex-wrap items-center justify-between gap-3 ${
+      checkedIn ? "border-primary/30 bg-primary/5" : "border-accent/30 bg-accent/5"
+    }`}>
+      <div className="min-w-0">
+        <p className="text-sm font-heading font-semibold flex items-center gap-1.5">
+          {checkedIn ? <UserCheck className="w-4 h-4 text-primary" /> : <Clock className="w-4 h-4 text-accent" />}
+          {checkedIn ? "You're checked in" : "Check in for this tournament"}
+        </p>
+        <p className="text-xs text-muted-foreground mt-0.5">
+          {checkedIn
+            ? "You're on the list the organizer seeds the bracket from."
+            : blockedReason || "Confirm you're here and ready to play."}
+        </p>
+        {windowLabel && <p className="text-[10px] text-muted-foreground mt-1">Check-in {windowLabel}</p>}
+        {error && <p className="text-xs text-destructive mt-1">{error}</p>}
+      </div>
+      {(canCheckIn || canCheckOut) && (
+        <button
+          onClick={() => submit(!checkedIn)}
+          disabled={saving}
+          className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-sm font-heading font-semibold disabled:opacity-50 ${
+            checkedIn ? "bg-muted text-muted-foreground" : "bg-primary text-primary-foreground"
+          }`}
+        >
+          {saving ? <Loader2 className="w-4 h-4 animate-spin" /> : checkedIn ? "Undo check-in" : "Check in"}
+        </button>
+      )}
+    </div>
+  );
+}
+
 function DisputeFileForm({ tournamentId }) {
   const [open, setOpen] = useState(false);
   const [description, setDescription] = useState("");
@@ -1712,6 +1783,17 @@ export default function TournamentDetail() {
           <div className="mt-4 text-sm text-destructive bg-destructive/10 border border-destructive/30 rounded-lg px-3 py-2">
             {error}
           </div>
+        )}
+
+        {/* Outside the registration_currently_open gate above on purpose: check-in
+            happens *after* registration closes (it closes at starts_at), so gating
+            this on it would hide the panel exactly when it's needed. */}
+        {!tournament.can_manage && myRegistration && (
+          <SelfCheckInPanel
+            registration={myRegistration}
+            tournament={tournament}
+            onUpdated={setMyRegistration}
+          />
         )}
 
         {!tournament.can_manage && myRegistration && <DisputeFileForm tournamentId={id} />}

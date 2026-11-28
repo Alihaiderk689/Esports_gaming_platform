@@ -2,6 +2,7 @@ import React from "react";
 import { Link } from "react-router-dom";
 import { Gamepad2, Calendar, Users, MapPin, Wifi, Award, Swords, ArrowRight } from "lucide-react";
 import { BRACKET_FORMAT_LABELS, formatMoney, formatDateRange } from "@/lib/tournamentFormat";
+import imageFallback from "@/assets/image-fallback.svg";
 
 // Wide Steam-style banners often carry their key art off-center — these two are
 // framed for the sides, so a plain center crop clips the character/logo.
@@ -27,8 +28,11 @@ export default function TournamentCard({ tournament: t }) {
       <Link to={`/tournaments/${t.id}`} className="block">
         <div className="relative h-44 overflow-hidden">
           <img
-            src={t.cover_image_url || `https://placehold.co/600x400/11131F/00F0FF?text=${encodeURIComponent(t.game)}`}
+            src={t.cover_image_url || imageFallback}
             alt=""
+            loading="lazy"
+            decoding="async"
+            onError={(e) => { e.currentTarget.src = imageFallback; }}
             style={{ objectPosition: COVER_OBJECT_POSITION[t.game?.toLowerCase()] || "center" }}
             className="absolute inset-0 w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
           />

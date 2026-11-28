@@ -1,0 +1,29 @@
+<!-- Local stand-in for a missing cover/logo image. Replaces the external
+     placehold.co URLs the card components used to point at: a third-party
+     request on the render path that stalls or fails outright when the host is
+     blocked, rate-limited or simply unreachable offline.
+
+     Deliberately text-free. The old URLs encoded the game/tournament name into
+     the image, but every card already renders that name as DOM text next to
+     the image, so the name was duplicated — and building it into the URL meant
+     a separate network fetch per distinct name, none of them cacheable across
+     cards. Colours are the theme's own tokens from index.css: background
+     0 0% 6.7%, primary 72 100% 50%, border 0 0% 18%. (Written without the
+     CSS custom-property prefix on purpose: a double hyphen is illegal inside
+     an XML comment, and an SVG that is not well-formed XML silently fails to
+     decode — naturalWidth stays 0 and every card shows a broken image.)
+
+     Kept under 4 KB on purpose: Vite's assetsInlineLimit (4096 B) inlines it as
+     a data URI, so the fallback costs zero requests and can never itself fail. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" width="120" height="120"
+     role="img" aria-hidden="true" preserveAspectRatio="xMidYMid slice">
+  <rect width="120" height="120" fill="#111111"/>
+  <g stroke="#2e2e2e" stroke-width="0.5">
+    <path d="M0 30h120M0 60h120M0 90h120M30 0v120M60 0v120M90 0v120"/>
+  </g>
+  <g transform="translate(60 60)" fill="none" stroke="#d4ff00" stroke-width="2.5"
+     stroke-linecap="round" stroke-linejoin="round" opacity="0.55">
+    <path d="M-16-6h32a9 9 0 0 1 9 9v6a9 9 0 0 1-9 9h-3l-5-5h-16l-5 5h-3a9 9 0 0 1-9-9v-6a9 9 0 0 1 9-9z"/>
+    <path d="M-9 4v-6M-12 1h6M9 1h.01M12 4h.01"/>
+  </g>
+</svg>

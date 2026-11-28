@@ -1,0 +1,15 @@
+{
+  "name": "esports-qa-bot",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Standalone end-to-end QA crawler for the Esports Pakistan React + Django stack.",
+  "scripts": {
+    "qa": "node run-qa.mjs",
+    "analyze": "node analyze.mjs",
+    "install-browser": "playwright install chromium"
+  },
+  "devDependencies": {
+    "playwright": "1.49.1"
+  }
+}

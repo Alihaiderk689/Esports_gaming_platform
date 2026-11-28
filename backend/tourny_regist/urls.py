@@ -37,6 +37,7 @@ urlpatterns = [
     path('registrations/<int:pk>/', views.RegistrationDeleteView.as_view()),
     path('registrations/<int:pk>/review/', views.RegistrationReviewView.as_view()),
     path('registrations/<int:pk>/check-in/', views.RegistrationCheckInView.as_view()),
+    path('registrations/<int:pk>/self-check-in/', views.RegistrationSelfCheckInView.as_view()),
     path('registrations/<int:pk>/cancel/', views.RegistrationCancelView.as_view()),
     path('registrations/<int:pk>/disqualify/', views.RegistrationDisqualifyView.as_view()),
     path('registrations/<int:pk>/history/', views.RegistrationHistoryView.as_view()),

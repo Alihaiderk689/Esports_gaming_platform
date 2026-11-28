@@ -9,13 +9,14 @@ import HeroBackground from "@/components/landing/herobackground";
 import ScrollProgress from "@/components/landing/ScrollProgress";
 import StatsBand from "@/components/landing/StatsBand";
 import HowItWorks from "@/components/landing/howitworks";
+import imageFallback from "@/assets/image-fallback.svg";
 
 const FALLBACK_GAMES = [
-  { id: 1, name: "Valorant", slug: "valorant", image: "/games/valorant.jpg", tagline: "5v5 tactical shooter", players: "2.4M" },
-  { id: 2, name: "Tekken 8", slug: "tekken", image: "/games/tekken8.jpg", tagline: "King of the Iron Fist", players: "1.1M" },
+  { id: 1, name: "Valorant", slug: "valorant", image: "/games/valorant.webp", tagline: "5v5 tactical shooter", players: "2.4M" },
+  { id: 2, name: "Tekken 8", slug: "tekken", image: "/games/tekken8.webp", tagline: "King of the Iron Fist", players: "1.1M" },
   { id: 3, name: "CS2", slug: "cs2", image: "https://images.unsplash.com/photo-1538481199705-c710c4e965fc?w=800&q=80", tagline: "Counter-Strike", players: "3.2M" },
   { id: 4, name: "Dota 2", slug: "dota2", image: "https://images.unsplash.com/photo-1551103782-8ab07afd45c1?w=800&q=80", tagline: "MOBA legend", players: "1.8M" },
-  { id: 5, name: "EA FC 25", slug: "ea-fc", image: "/games/ea-fc25.jpg", tagline: "Virtual football", players: "2.0M" },
+  { id: 5, name: "EA FC 25", slug: "ea-fc", image: "/games/ea-fc25.webp", tagline: "Virtual football", players: "2.0M" },
 ];
 
 const FALLBACK_TOURNAMENTS = [
@@ -189,8 +190,13 @@ export default function Landing() {
                   className="group relative aspect-[3/4] rounded-2xl overflow-hidden glass border border-border/60 cursor-pointer"
                 >
                   <img
-                    src={g.image || g.logo_url || g.cover_image_url || g.banner || `https://placehold.co/600x800/11131F/00F0FF?text=${encodeURIComponent(g.name)}`}
+                    src={g.image || g.logo_url || g.cover_image_url || g.banner || imageFallback}
                     alt={g.name}
+                    loading="lazy"
+                    decoding="async"
+                    width={1024}
+                    height={1024}
+                    onError={(e) => { e.currentTarget.src = imageFallback; }}
                     className="absolute inset-0 w-full h-full object-cover opacity-60 group-hover:opacity-80 group-hover:scale-110 transition-all duration-700"
                   />
                   <div className="absolute inset-0 bg-gradient-to-t from-background via-background/40 to-transparent" />

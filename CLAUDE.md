@@ -43,8 +43,14 @@ python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 cp .env.example .env        # fill in secrets — see Environment below
 python manage.py migrate
-python manage.py runserver
+python manage.py runserver   # serves on :8002, NOT Django's usual :8000
 ```
+
+`core/apps.py` patches `runserver`'s `default_port` to `8002`, so the bare command
+above serves there. Three things must name that same origin or local dev breaks:
+`frontend/.env`'s `VITE_API_URL`, the `connect-src` in `frontend/index.html`'s CSP
+(a mismatch blocks every API call *before it is sent*, which no client-side
+`catch` can suppress), and `src/lib/api.js`'s dev fallback.
 
 Run all tests: `python manage.py test`
 Run one app's tests: `python manage.py test brackets` (also: `core`, `games`, `organizer`, `tourny_regist`, `partners`, `rag_chat`)
@@ -61,14 +67,24 @@ RAG assistant debugging (no HTTP/auth needed):
 ```bash
 cd frontend
 npm install
-npm run dev          # Vite dev server, expects backend at VITE_API_URL (default http://localhost:8000)
+npm run dev          # Vite dev server on :5173; calls VITE_API_URL (dev fallback http://localhost:8002)
 npm run build
 npm run lint          # eslint . --quiet
 npm run lint:fix
 npm run typecheck    # tsc -p ./jsconfig.json — JS files under checkJs, not a TS project
 ```
 
-There is no frontend test runner configured (no test script in `package.json`).
+`npm test` runs Vitest (`npm run test:watch` to watch). Tests are co-located
+(`*.test.js`/`*.test.jsx` next to the file they cover) and coverage is deliberately
+targeted rather than exhaustive — the auth token flow, API error shapes, OTP-resend
+error surfacing, check-in eligibility, and the lazy-chatbot mount contract.
+
+**Don't change `server.port` in `vite.config.js`.** 5173 is assumed by
+`backend/.env`'s `CORS_ORIGINS`/`CSRF_TRUSTED_ORIGINS`/`FRONTEND_URL`, three
+`config/settings.py` defaults, `ci.yml`, and the
+`http://localhost:5173/auth/google/callback` redirect URI registered in Google
+Cloud Console — which Google rejects on any other port. It was briefly 5174, and
+that silently broke both CORS and Google sign-in locally.
 
 ## Architecture
 

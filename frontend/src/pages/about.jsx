@@ -3,6 +3,7 @@ import { Link, useNavigate } from "react-router-dom";
 import { motion } from "framer-motion";
 import { Trophy, Users, Gamepad2, Swords, ShieldCheck, TrendingUp, ChevronRight } from "lucide-react";
 import { api } from "@/lib/api";
+import imageFallback from "@/assets/image-fallback.svg";
 import { useAuth } from "@/lib/appauth";
 
 const PILLARS = [
@@ -36,12 +37,7 @@ export default function About() {
   // visitors and approved organizers can still reach it directly.
   useEffect(() => {
     if (!user || user.is_staff) return;
-    api
-      .get("/api/organizer/status/")
-      .then((data) => {
-        if (data.status !== "approved") navigate("/", { replace: true });
-      })
-      .catch(() => navigate("/", { replace: true }));
+    if (user.organizer_status !== "approved") navigate("/", { replace: true });
   }, [user, navigate]);
 
   return (
@@ -149,8 +145,11 @@ export default function About() {
                   className="group relative aspect-[3/4] rounded-xl overflow-hidden glass border border-border/60 hover:neon-border transition-all"
                 >
                   <img
-                    src={g.logo_url || `https://placehold.co/300x400/11131F/00F0FF?text=${encodeURIComponent(g.name)}`}
+                    src={g.logo_url || imageFallback}
                     alt={g.name}
+                    loading="lazy"
+                    decoding="async"
+                    onError={(e) => { e.currentTarget.src = imageFallback; }}
                     className="absolute inset-0 w-full h-full object-cover opacity-70 group-hover:opacity-100 transition-opacity duration-500"
                   />
                   <div className="absolute inset-0 bg-gradient-to-t from-background via-background/30 to-transparent" />

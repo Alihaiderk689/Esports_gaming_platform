@@ -204,6 +204,155 @@ def duplicate_tournament(tournament, actor):
     return new_tournament
 
 
+#: Statuses a registration can never be checked in from, regardless of whether the
+#: tournament charges a fee. Mirrored on the frontend by
+#: `src/lib/registrationStatus.js:TERMINAL_NEGATIVE_STATUSES` — that copy is only an
+#: affordance hint; this one is authoritative.
+CHECK_IN_BLOCKED_STATUSES = (
+    Registration.Status.REJECTED, Registration.Status.DISQUALIFIED, Registration.Status.CANCELLED,
+)
+
+
+def check_in_window_state(tournament):
+    """Is the organizer's self-service check-in window open right now?
+
+    Returns `(open, reason)` — `reason` is a player-facing sentence when closed.
+
+    A tournament with *neither* `check_in_start` nor `check_in_end` set has no window
+    at all, which deliberately means self-service check-in is unavailable rather than
+    open forever: the organizer never opted into it, and an always-open window would
+    let a player check themselves in months before the event. The organizer's own
+    endpoint (`RegistrationCheckInView`) is unaffected and still works in that case,
+    which is why this returns a reason naming that fallback. Setting only one bound is
+    valid and means open-ended in the unset direction."""
+    if tournament.check_in_start is None and tournament.check_in_end is None:
+        return False, (
+            'This tournament has no self check-in window — the organizer will check you in directly.'
+        )
+    now = timezone.now()
+    if tournament.check_in_start and now < tournament.check_in_start:
+        return False, 'Check-in has not opened yet for this tournament.'
+    if tournament.check_in_end and now > tournament.check_in_end:
+        return False, 'Check-in has closed for this tournament.'
+    return True, None
+
+
+def self_check_in_availability(registration):
+    """Whether `registration.player` is allowed to change their *own* check-in state
+    right now, and if not, why — as `(allowed, reason)`.
+
+    Deliberately says nothing about which direction they'd be moving: it answers
+    eligibility and timing only, so checking in and undoing a check-in are governed by
+    exactly the same window (a player who checks in by mistake can undo it until the
+    window shuts, and not after). The caller combines this with `checked_in` — see
+    `RegistrationSerializer.get_can_self_check_in`/`get_can_self_check_out`, which is
+    also why the frontend never re-derives any of this: the single documented failure
+    mode of this feature's affordance is the two drifting apart (see
+    `src/lib/registrationStatus.js`'s header for the last time that happened).
+
+    Stricter than the organizer path on purpose: that one admits a PENDING registration
+    on a free tournament (`registration_fee > 0` gates its payment check), because an
+    organizer waving someone in is a deliberate act. Nobody is waving here, so
+    self-service requires an outright APPROVED registration."""
+    tournament = registration.tournament
+
+    if tournament.status != Tournament.Status.APPROVED:
+        return False, 'This tournament is not currently open for check-in.'
+    # hasattr() on a reverse one-to-one caches in the instance's fields_cache, so
+    # repeated calls against one tournament object cost a single query, not one each.
+    if hasattr(tournament, 'bracket'):
+        return False, 'The bracket has already been generated, so check-in is closed.'
+
+    if registration.status == Registration.Status.PENDING:
+        return False, 'Your registration is still awaiting payment review, so you cannot check in yet.'
+    if registration.status != Registration.Status.APPROVED:
+        return False, f'A {registration.status} registration cannot be checked in.'
+
+    return check_in_window_state(tournament)
+
+
+def set_check_in(registration, actor, *, checked_in, self_service=False):
+    """The single place a registration's `checked_in` flag ever moves, for both the
+    organizer-facing endpoint (`RegistrationCheckInView`) and the player's own
+    (`RegistrationSelfCheckInView`) — the same reason every other action in this module
+    is a function rather than view code: a third caller gets these rules automatically
+    (`tests.ServiceLayerInvariantTests` asserts exactly that, with no view in between).
+
+    `self_service=True` additionally enforces `self_check_in_availability`. Ownership is
+    *not* checked here — that is the view's job, since the two endpoints answer "who may
+    act on this registration" very differently (staff/organizer vs. the player alone).
+
+    Locking: this takes the Tournament row lock and deliberately does *not* lock the
+    Registration row.
+      - The Tournament lock is the one that matters, because the real race is against
+        bracket generation: `brackets.services` takes that same lock before reading
+        `registrations.filter(checked_in=True)`, so the bracket-exists check below can
+        no longer be overtaken by a generation that commits a moment later. Without it a
+        check-in could land between generation's read and its commit, leaving a
+        checked-in player whom no match in the bracket accounts for.
+      - Two concurrent check-ins of the same registration are serialized by that same
+        lock, so the "already checked in" check below is race-free without a second
+        lock; the loser gets a clean 400.
+      - Locking the Registration row *as well* would create a Tournament->Registration
+        order, inverting `cancel_registration`/`disqualify_registration`, which lock the
+        Registration row and (in the disqualify case) only reach for a Tournament lock
+        after their own transaction has committed. One lock keeps this module's promise
+        in its module docstring — it only ever locks the Tournament row — intact."""
+    with transaction.atomic():
+        _lock_tournament(registration.tournament_id)
+        # Re-read inside the lock: the instance handed in was fetched before it, so its
+        # checked_in/status could be stale by exactly the margin this lock exists to close.
+        registration = Registration.objects.select_related('tournament').get(pk=registration.pk)
+        tournament = registration.tournament
+
+        # Once a bracket exists, the checked-in set at generation time is what
+        # eligible_participants()/seed_players() (brackets/services.py) were built
+        # from — and standings()/generate_next_swiss_round() re-derive *live* from
+        # whatever is currently checked_in, not a roster frozen at generation time.
+        # Toggling check-in after the fact either injects someone who never played
+        # earlier rounds into a later one, or silently drops someone with a completed
+        # result and no forfeit recorded. lifecycle.disqualify_registration is the
+        # correct way to remove a bracket-era participant — it forfeits their live
+        # match as part of the same transaction.
+        if hasattr(tournament, 'bracket'):
+            raise ValidationError({
+                'detail': (
+                    'This tournament already has a bracket — check-in status can no longer be changed here. '
+                    'Use disqualification to remove a participant.'
+                ),
+            })
+
+        if checked_in and registration.checked_in:
+            raise ValidationError({'detail': 'This registration is already checked in.'})
+        if not checked_in and not registration.checked_in:
+            raise ValidationError({'detail': 'This registration is not checked in.'})
+
+        if self_service:
+            allowed, reason = self_check_in_availability(registration)
+            if not allowed:
+                raise ValidationError({'detail': reason})
+
+        if checked_in:
+            # These statuses are terminal/negative regardless of whether the tournament
+            # charges a fee — a disqualified player (already forfeited out of their
+            # bracket match) must not be checkable back in on a free tournament, where
+            # the registration_fee > 0 gate below never even runs.
+            if registration.status in CHECK_IN_BLOCKED_STATUSES:
+                raise ValidationError({'detail': f'A {registration.status} registration cannot be checked in.'})
+            if tournament.registration_fee > 0 and registration.status != Registration.Status.APPROVED:
+                raise ValidationError({'detail': 'This registration cannot be checked in until its payment is approved.'})
+            registration.checked_in = True
+            registration.checked_in_at = timezone.now()
+        else:
+            registration.checked_in = False
+            registration.checked_in_at = None
+
+        registration.save(update_fields=['checked_in', 'checked_in_at'])
+        action = 'registration.checked_in' if checked_in else 'registration.checked_out'
+        log_action(actor, action, registration, self_service=self_service)
+    return registration
+
+
 def _is_safe_to_cancel_registration(registration):
     # brackets.Match is imported locally rather than at module level: tourny_regist
     # doesn't otherwise depend on brackets (brackets depends on tourny_regist, not

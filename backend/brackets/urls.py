@@ -11,6 +11,8 @@ urlpatterns = [
     path('tournaments/<int:pk>/matches/', views.TournamentMatchesView.as_view()),
     path('matches/<int:pk>/', views.MatchDetailView.as_view()),
     path('matches/<int:pk>/result/', views.MatchResultView.as_view()),
+    path('matches/<int:pk>/report/', views.MatchResultReportView.as_view()),
+    path('tournaments/<int:pk>/result-reports/', views.TournamentResultReportsView.as_view()),
     path('matches/<int:pk>/override/', views.MatchOverrideView.as_view()),
     path('matches/<int:pk>/forfeit/', views.MatchForfeitView.as_view()),
     path('matches/<int:pk>/schedule/', views.MatchScheduleView.as_view()),

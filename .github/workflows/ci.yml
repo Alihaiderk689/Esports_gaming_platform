@@ -104,7 +104,7 @@ jobs:
         run: python manage.py test
 
   frontend-ci:
-    name: Frontend lint, typecheck & build
+    name: Frontend lint, typecheck, test & build
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -116,7 +116,14 @@ jobs:
       - name: Set up Node
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          # 24 (LTS), not 20: the test toolchain cannot run on Node 20 at all.
+          # jsdom@30 requires ^22.22.2 || ^24.15.0 || >=26, and the undici it
+          # pulls in requires >=22.19.0 — on Node 20 the jsdom environment fails
+          # to boot with "webidl.util.markAsUncloneable is not a function" before
+          # a single test runs. That incompatibility was latent for as long as CI
+          # never ran the tests; `npm ci` does not enforce `engines`. Keep this in
+          # step with frontend/Dockerfile's base image.
+          node-version: "24"
           cache: "npm"
           cache-dependency-path: frontend/package-lock.json
 
@@ -128,6 +135,12 @@ jobs:
 
       - name: Typecheck
         run: npm run typecheck
+
+      # Vitest, jsdom environment — no browser download needed, so this adds
+      # seconds rather than minutes. Runs before Build so a failing assertion
+      # reports as a test failure rather than being masked by a later step.
+      - name: Test
+        run: npm test
 
       - name: Build
         run: npm run build

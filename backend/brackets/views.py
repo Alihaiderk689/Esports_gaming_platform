@@ -1,24 +1,28 @@
 from django.contrib.contenttypes.models import ContentType
 from django.db import IntegrityError, transaction
+from django.db.models import Q
 from django.shortcuts import get_object_or_404
 from rest_framework import generics, permissions, status
 from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from brackets.models import Bracket, Match
+from brackets.models import Bracket, Match, MatchResultReport
 from brackets.permissions import IsPublicOrTournamentStakeholder
 from brackets.serializers import (
     BracketSerializer,
     MatchForfeitSerializer,
     MatchNotesSerializer,
     MatchOverrideSerializer,
+    MatchResultReportCreateSerializer,
+    MatchResultReportSerializer,
     MatchResultSerializer,
     MatchScheduleSerializer,
     MatchSerializer,
 )
 from brackets.services import (
     NeedsAdminReview,
+    ReportOutcome,
     complete_match,
     finalize_tournament_champion,
     forfeit_match,
@@ -32,6 +36,7 @@ from brackets.services import (
     generate_three_game_guarantee_bracket,
     override_match_result,
     preview_bracket,
+    report_match_result,
     reset_bracket,
 )
 from core.audit import log_action
@@ -204,6 +209,113 @@ class MatchResultView(APIView):
         finalize_tournament_champion(match.tournament)
 
         return Response(MatchSerializer(match).data)
+
+
+def _is_match_participant(user, match):
+    return user.pk in (match.player1_id, match.player2_id)
+
+
+class MatchResultReportView(APIView):
+    """Self-service result reporting for the two players in a match.
+
+    POST records this player's claim about who won; when both players' claims agree the
+    match is completed through the ordinary `complete_match` path, and when they
+    disagree a Dispute is filed for the organizer. All of that logic (and all of its
+    locking) is in `brackets.services.report_match_result` — see its docstring.
+
+    Participants only, deliberately *not* staff/the organizer: they have
+    `MatchResultView`, which writes the result authoritatively in one step. Letting
+    them also file a "claim" would create a second, weaker way to do the same thing and
+    an obvious question about which one wins.
+
+    GET returns both claims for the match, restricted to the two players and
+    staff/the organizer — a claim is an assertion about a live match, so it isn't part
+    of the public bracket payload (`MatchSerializer`)."""
+    permission_classes = [permissions.IsAuthenticated]
+
+    def _get_match(self, pk):
+        return get_object_or_404(
+            Match.objects.select_related('tournament', 'player1', 'player2'), pk=pk,
+        )
+
+    def get(self, request, pk):
+        match = self._get_match(pk)
+        may_read = (
+            _is_match_participant(request.user, match)
+            or IsTournamentStaffOrAdmin().has_object_permission(request, self, match.tournament)
+        )
+        if not may_read:
+            raise PermissionDenied('Only the players in this match or the tournament staff can see its reports.')
+
+        reports = MatchResultReport.objects.filter(match=match).select_related(
+            'reported_by', 'reported_winner', 'match__tournament',
+        )
+        return Response(MatchResultReportSerializer(reports, many=True).data)
+
+    def post(self, request, pk):
+        match = self._get_match(pk)
+        if not _is_match_participant(request.user, match):
+            if IsTournamentStaffOrAdmin().has_object_permission(request, self, match.tournament):
+                raise PermissionDenied(
+                    'Tournament staff record results directly instead of reporting them — '
+                    'use the match result endpoint.',
+                )
+            raise PermissionDenied('Only a player in this match can report its result.')
+
+        serializer = MatchResultReportCreateSerializer(data=request.data, context={'match': match})
+        serializer.is_valid(raise_exception=True)
+
+        winner_id = serializer.validated_data['winner']
+        winner = match.player1 if match.player1_id == winner_id else match.player2
+
+        outcome, report, opponent_report, dispute = report_match_result(
+            match, request.user, winner, serializer.validated_data.get('score', ''),
+        )
+
+        detail = {
+            ReportOutcome.AWAITING_OPPONENT: 'Result reported. Waiting for your opponent to confirm it.',
+            ReportOutcome.CONFIRMED: 'Both players agree — the result has been recorded.',
+            ReportOutcome.CONFLICT: (
+                'Your report does not match your opponent’s, so a dispute has been opened '
+                'for the organizer to decide.'
+            ),
+        }[outcome]
+
+        # Re-read so the payload reflects what completion actually wrote (status,
+        # winner, and — for a completed match — nothing else having changed under us).
+        match.refresh_from_db()
+        return Response({
+            'outcome': outcome,
+            'detail': detail,
+            'report': MatchResultReportSerializer(report).data,
+            'opponent_report': MatchResultReportSerializer(opponent_report).data if opponent_report else None,
+            'dispute': DisputeSerializer(dispute, context={'request': request}).data if dispute else None,
+            'match': MatchSerializer(match).data,
+        })
+
+
+class TournamentResultReportsView(APIView):
+    """Every self-reported claim in one tournament that the requester is entitled to
+    see: staff and the organizer get all of them, a participant gets the ones for their
+    own matches, and anyone else gets an empty list rather than a 403 (a spectator
+    legitimately browsing a published bracket simply has no reports to see).
+
+    Exists so the bracket page can render each match's reporting state in one request
+    instead of one per match."""
+    permission_classes = [permissions.IsAuthenticated, IsPublicOrTournamentStakeholder]
+
+    def get(self, request, pk):
+        tournament = get_object_or_404(Tournament, pk=pk)
+        self.check_object_permissions(request, tournament)
+
+        reports = MatchResultReport.objects.filter(match__tournament=tournament).select_related(
+            'reported_by', 'reported_winner', 'match__tournament',
+        )
+        if not IsTournamentStaffOrAdmin().has_object_permission(request, self, tournament):
+            reports = reports.filter(
+                Q(match__player1=request.user) | Q(match__player2=request.user),
+            )
+        return Response(MatchResultReportSerializer(reports, many=True).data)
 
 
 class MatchOverrideView(APIView):

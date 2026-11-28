@@ -41,7 +41,14 @@ export default defineConfig({
     },
   },
   server: {
-    port: 5174,
+    // 5173, not 5174, and it matters in three places that all assume it:
+    // backend/.env's CORS_ORIGINS + CSRF_TRUSTED_ORIGINS + FRONTEND_URL (and
+    // config/settings.py's defaults for all three), .github/workflows/ci.yml,
+    // and — least recoverably — the `http://localhost:5173/auth/google/callback`
+    // redirect URI registered in Google Cloud Console, which Google rejects on
+    // any other port. Serving on 5174 silently broke CORS and Google sign-in in
+    // local development.
+    port: 5173,
   },
   test: {
     environment: 'jsdom',

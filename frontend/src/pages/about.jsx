@@ -37,12 +37,7 @@ export default function About() {
   // visitors and approved organizers can still reach it directly.
   useEffect(() => {
     if (!user || user.is_staff) return;
-    api
-      .get("/api/organizer/status/")
-      .then((data) => {
-        if (data.status !== "approved") navigate("/", { replace: true });
-      })
-      .catch(() => navigate("/", { replace: true }));
+    if (user.organizer_status !== "approved") navigate("/", { replace: true });
   }, [user, navigate]);
 
   return (
@@ -147,14 +142,14 @@ export default function About() {
                 <Link
                   key={g.id}
                   to={`/games/${g.slug}`}
-                    loading="lazy"
-                    decoding="async"
-                    onError={(e) => { e.currentTarget.src = imageFallback; }}
                   className="group relative aspect-[3/4] rounded-xl overflow-hidden glass border border-border/60 hover:neon-border transition-all"
                 >
                   <img
                     src={g.logo_url || imageFallback}
                     alt={g.name}
+                    loading="lazy"
+                    decoding="async"
+                    onError={(e) => { e.currentTarget.src = imageFallback; }}
                     className="absolute inset-0 w-full h-full object-cover opacity-70 group-hover:opacity-100 transition-opacity duration-500"
                   />
                   <div className="absolute inset-0 bg-gradient-to-t from-background via-background/30 to-transparent" />

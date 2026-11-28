@@ -145,15 +145,45 @@ class LogoutSerializer(serializers.Serializer):
 
 
 class ProfileSerializer(serializers.ModelSerializer):
+    organizer_status = serializers.SerializerMethodField()
+
     class Meta:
         model = User
         fields = [
             'id', 'email', 'first_name', 'last_name',
             'is_email_verified', 'is_staff', 'is_superuser', 'date_joined',
+            'organizer_status',
         ]
         read_only_fields = [
             'id', 'email', 'is_email_verified', 'is_staff', 'is_superuser', 'date_joined',
+            'organizer_status',
         ]
+
+    def get_organizer_status(self, obj):
+        """`'pending'`/`'approved'`/`'rejected'`, or None for a user who has never
+        applied to be an organizer.
+
+        Exists so the frontend can answer "is this user an organizer?" from the
+        session it already has. Previously the only way to ask was
+        `GET /api/organizer/status/`, which answers "no" with a 404 by design
+        (`organizer.views._get_organizer`, and a test pins that behaviour) — so
+        five separate call sites probed it on nearly every page and every ordinary
+        player collected a browserlogged 404 per page load. A 404 is the right
+        answer for *that* endpoint; it is simply the wrong question to ask five
+        times per navigation, and no amount of client-side catching can suppress
+        the console entry the browser writes for a failed request.
+
+        `getattr(..., None)` is safe on a reverse one-to-one even when no related
+        row exists: Django's `RelatedObjectDoesNotExist` subclasses `AttributeError`
+        precisely so `getattr`/`hasattr` behave. That also keeps `core` from
+        importing `organizer`, which depends on `core` and not the reverse.
+
+        Costs one extra query on the (single-object) endpoints that use this
+        serializer, and saves up to five HTTP round trips per page in exchange.
+        Safe to add here only because ProfileSerializer is never used for a list —
+        if that ever changes, `select_related('organizer_profile')` the queryset."""
+        organizer = getattr(obj, 'organizer_profile', None)
+        return organizer.status if organizer is not None else None
 
 
 class ForgotPasswordSerializer(serializers.Serializer):

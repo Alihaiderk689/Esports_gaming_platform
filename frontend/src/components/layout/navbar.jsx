@@ -1,8 +1,7 @@
-import React, { useEffect, useState } from "react";
+import React, { useState } from "react";
 import { Link, useNavigate, useLocation } from "react-router-dom";
 import { motion, AnimatePresence } from "framer-motion";
 import { useAuth } from "@/lib/appauth";
-import { api } from "@/lib/api";
 import { Menu, X, ChevronDown, LogOut, User as UserIcon, Trophy, LayoutGrid, Plus, ClipboardList, MessageSquare, Search, Settings, ShieldCheck, Building2, Home, Info } from "lucide-react";
 import Logo from "@/components/Logo";
 import RoleBadge from "@/components/players/rolebadge";
@@ -29,18 +28,14 @@ export default function Navbar({ onToggleChat }) {
   const { user, logout } = useAuth();
   const [menuOpen, setMenuOpen] = useState(false);
   const [userMenu, setUserMenu] = useState(false);
-  const [isOrganizer, setIsOrganizer] = useState(false);
+  // Read off the session rather than probed over HTTP: /api/organizer/status/
+  // answers "not an organizer" with a 404 by design, so asking here logged a
+  // console error on every page for every ordinary player. organizer_status comes
+  // from /api/auth/me/ (core.serializers.ProfileSerializer).
+  const isOrganizer = user?.organizer_status === "approved";
   const [searchOpen, setSearchOpen] = useState(false);
   const navigate = useNavigate();
   const location = useLocation();
-
-  useEffect(() => {
-    if (!user || user.is_staff) return;
-    api
-      .get("/api/organizer/status/")
-      .then((data) => setIsOrganizer(data.status === "approved"))
-      .catch(() => setIsOrganizer(false));
-  }, [user]);
 
   // Admins are restricted to the admin dashboard — no player/organizer-facing nav for them.
   // Logged-in players don't get "About" — that's still shown to logged-out visitors, though.

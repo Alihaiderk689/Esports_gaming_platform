@@ -771,7 +771,6 @@ export default function BracketPage() {
       .then((b) => {
         setBracket(b);
         setBracketState("ready");
-        loadResultReports();
       })
       .catch((e) => {
         if (e.status === 404) setBracketState("none");
@@ -781,11 +780,18 @@ export default function BracketPage() {
 
   useEffect(() => {
     setLoading(true);
+    // All three requests start in the same tick. The reports fetch used to be
+    // chained inside loadBracket()'s .then(), which made it wait a whole round
+    // trip for a response it does not actually depend on — it is keyed by match
+    // id and the server scopes it on its own. It costs one request that returns
+    // an empty list when no bracket exists yet, which is cheaper than the
+    // serialised round trip it replaces.
     api.get(`/api/tournaments/${id}/`)
       .then(setTournament)
       .catch((e) => setLoadError(e.message || "Could not load this tournament."))
       .finally(() => setLoading(false));
     loadBracket();
+    loadResultReports();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id]);
 
@@ -876,9 +882,11 @@ export default function BracketPage() {
 
   const reportMatchResult = async (matchId, payload) => {
     const result = await api.post(`/api/matches/${matchId}/report/`, payload);
-    // Reload both: an agreeing pair of reports completes the match (and can advance
-    // the winner or decide the champion), so the bracket itself may have changed.
+    // Both, in parallel: an agreeing pair of reports completes the match (and can
+    // advance the winner or decide the champion), so the bracket may have changed —
+    // and this player's own claim needs to show up in the panel either way.
     loadBracket();
+    loadResultReports();
     return result;
   };
 

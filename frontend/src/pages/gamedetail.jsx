@@ -4,6 +4,7 @@ import { ArrowLeft, ArrowRight, Loader2, Calendar, Award, Users, Trophy } from "
 import { api } from "@/lib/api";
 import { formatMoney, formatDateRange } from "@/lib/tournamentFormat";
 import TournamentCard from "@/components/tournaments/TournamentCard";
+import imageFallback from "@/assets/image-fallback.svg";
 
 export default function GameDetail() {
   const { slug } = useParams();
@@ -55,14 +56,22 @@ export default function GameDetail() {
     );
   }
 
-  const cover = game.logo_url || `https://placehold.co/1600x900/11131F/00F0FF?text=${encodeURIComponent(game.name)}`;
+  const cover = game.logo_url || imageFallback;
   const featured = tournaments.find((t) => t.phase === "upcoming") || tournaments.find((t) => t.phase === "live");
   const upcomingOrLive = tournaments.filter((t) => t.phase === "upcoming" || t.phase === "live");
 
   return (
     <div>
       <div className="relative h-64 sm:h-80 overflow-hidden">
-        <img src={cover} alt="" className="absolute inset-0 w-full h-full object-cover" />
+        {/* Hero image: deliberately NOT loading="lazy" — it is this page's
+            likely LCP element, and lazy-loading it would cost a round trip. */}
+        <img
+          src={cover}
+          alt=""
+          decoding="async"
+          onError={(e) => { e.currentTarget.src = imageFallback; }}
+          className="absolute inset-0 w-full h-full object-cover"
+        />
         <div className="absolute inset-0 bg-gradient-to-t from-background via-background/70 to-background/20" />
         <div className="absolute inset-0 bg-gradient-to-r from-background/80 via-transparent to-transparent" />
 

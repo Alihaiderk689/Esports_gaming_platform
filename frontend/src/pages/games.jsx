@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { Search, Loader2, Gamepad2 } from "lucide-react";
 import { api } from "@/lib/api";
+import imageFallback from "@/assets/image-fallback.svg";
 
 export default function Games() {
   const [games, setGames] = useState([]);
@@ -70,8 +71,11 @@ export default function Games() {
               className="group relative aspect-[3/4] rounded-2xl overflow-hidden glass border border-border/60"
             >
               <img
-                src={g.logo_url || `https://placehold.co/600x800/11131F/00F0FF?text=${encodeURIComponent(g.name)}`}
+                src={g.logo_url || imageFallback}
                 alt={g.name}
+                loading="lazy"
+                decoding="async"
+                onError={(e) => { e.currentTarget.src = imageFallback; }}
                 className="absolute inset-0 w-full h-full object-cover opacity-60 group-hover:opacity-80 group-hover:scale-110 transition-all duration-700"
               />
               <div className="absolute inset-0 bg-gradient-to-t from-background via-background/40 to-transparent" />

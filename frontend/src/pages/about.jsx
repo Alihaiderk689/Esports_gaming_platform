@@ -3,6 +3,7 @@ import { Link, useNavigate } from "react-router-dom";
 import { motion } from "framer-motion";
 import { Trophy, Users, Gamepad2, Swords, ShieldCheck, TrendingUp, ChevronRight } from "lucide-react";
 import { api } from "@/lib/api";
+import imageFallback from "@/assets/image-fallback.svg";
 import { useAuth } from "@/lib/appauth";
 
 const PILLARS = [
@@ -146,10 +147,13 @@ export default function About() {
                 <Link
                   key={g.id}
                   to={`/games/${g.slug}`}
+                    loading="lazy"
+                    decoding="async"
+                    onError={(e) => { e.currentTarget.src = imageFallback; }}
                   className="group relative aspect-[3/4] rounded-xl overflow-hidden glass border border-border/60 hover:neon-border transition-all"
                 >
                   <img
-                    src={g.logo_url || `https://placehold.co/300x400/11131F/00F0FF?text=${encodeURIComponent(g.name)}`}
+                    src={g.logo_url || imageFallback}
                     alt={g.name}
                     className="absolute inset-0 w-full h-full object-cover opacity-70 group-hover:opacity-100 transition-opacity duration-500"
                   />

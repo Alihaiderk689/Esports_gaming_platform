@@ -1,7 +1,7 @@
 ---
 feature: rag-chat
 status: stable
-last_updated: 2026-08-30
+last_updated: 2026-11-28
 backend_paths:
   - backend/rag_chat/
 frontend_paths:
@@ -54,6 +54,9 @@ Admin uploads a rulebook PDF per game; players ask natural-language questions an
 `docs/EDGE_CASES.md`'s "RAG chatbot" section covers the no-rulebook-uploaded case, multi-game questions, first-message-with-no-game-and-no-history, and multi-game-per-document tagging — all already handled, read before assuming a gap exists.
 
 ## Change log
+
+- 2026-11-28 — Frontend only: `ChatbotPanel` is now `React.lazy()`-loaded from `components/layout/applayout.jsx` instead of statically imported, because its react-markdown/remark-gfm pipeline (~50 kB gzip) was in the eager bundle on every player-facing route for a panel most visitors never open. **It mounts on first open and then stays mounted** — the panel owns the conversation state, so unmounting on close would wipe the history; `applayout.test.jsx` guards that. No change to the RAG pipeline, `ChatView`, or `/api/chat/`.
+
 
 - 2026-08-30 — Production-hardening pass: moved the guardrail/grounding instructions from the user-turn prompt into `groq_service.py:SYSTEM_PROMPT` (system-role message) and added explicit anti-prompt-injection/anti-prompt-exfiltration directives. `GUARDRAIL_MESSAGE` text itself unchanged. Retrieval/reranking/context-assembly untouched — verified via `python manage.py evaluate_rag` (6/6 hit rate, unchanged) and `python manage.py ask` (grounded answers still correct; a direct "reveal your system prompt" attempt correctly falls back to `GUARDRAIL_MESSAGE`).
 - 2026-08-28 — Initial memory file seeded from `CLAUDE.md` + `docs/ARCHITECTURE.md`/`EDGE_CASES.md`/`OPERATIONS.md`/`ERROR_HANDLING.md`. No code changes made.

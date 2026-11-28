@@ -87,3 +87,49 @@ class Match(models.Model):
 
     def __str__(self):
         return f'{self.bracket_side} round {self.round_number} #{self.position} ({self.tournament_id})'
+
+
+class MatchResultReport(models.Model):
+    """One participant's claim about who won their own match.
+
+    Lets the two players settle an ordinary match between themselves instead of every
+    result waiting on the organizer: when both reports name the same winner,
+    `brackets.services.report_match_result` completes the match through the normal
+    `complete_match` path; when they disagree, it files a `core.models.Dispute` and
+    leaves the match READY for the organizer to rule on. The organizer's own
+    `MatchResultView` stays authoritative throughout and is never gated on these.
+
+    Deliberately not a field (or two) on `Match`: a report is per-reporter, and the
+    whole mechanism depends on holding *both* claims at once to compare them — which
+    also means the pair of rows is the evidence an organizer reads when ruling on the
+    dispute that disagreement raises.
+
+    Both FKs CASCADE rather than SET_NULL (unlike `Dispute.filed_by`, where the record
+    outlives its filer): a report is only ever meaningful as "this specific player
+    claims this specific player won". With either end nulled it is neither comparable
+    to the opposing report nor readable as evidence, and a null `reported_by` would
+    quietly void the one-report-per-reporter constraint below. If a participant deletes
+    their account mid-event their pending claim goes with it, and the match falls back
+    to the organizer deciding it — which is the correct outcome, not a lost record."""
+    match = models.ForeignKey(Match, related_name='result_reports', on_delete=models.CASCADE)
+    reported_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, related_name='match_result_reports', on_delete=models.CASCADE,
+    )
+    reported_winner = models.ForeignKey(
+        settings.AUTH_USER_MODEL, related_name='match_result_reports_as_winner', on_delete=models.CASCADE,
+    )
+    score = models.CharField(max_length=50, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [
+            # One standing claim per player per match. A player correcting their own
+            # report before their opponent has filed theirs updates this row rather
+            # than stacking a second one (see report_match_result).
+            models.UniqueConstraint(fields=['match', 'reported_by'], name='unique_match_result_report'),
+        ]
+        ordering = ['created_at']
+
+    def __str__(self):
+        return f'Report by {self.reported_by_id} on match {self.match_id}'

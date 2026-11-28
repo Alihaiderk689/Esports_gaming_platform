@@ -8,7 +8,7 @@ from django.http import HttpResponse
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import generics, permissions, status
-from rest_framework.exceptions import PermissionDenied, ValidationError
+from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
@@ -915,60 +915,58 @@ class RegistrationCancelView(APIView):
         return Response(RegistrationSerializer(registration, context={'request': request}).data)
 
 
+def _requested_check_in_direction(data):
+    """`{"checked_in": ...}` as a bool, defaulting to True (check in) when absent.
+    Accepts the string forms a plain HTML form / query-ish client sends, since both
+    check-in endpoints are reachable with either JSON or form encoding."""
+    value = data.get('checked_in', True)
+    if isinstance(value, str):
+        return value.strip().lower() not in ('false', '0', '')
+    return bool(value)
+
+
 class RegistrationCheckInView(APIView):
+    """Organizer/staff check-in — the desk-side action, which can wave in a
+    registration the player themselves couldn't (see
+    lifecycle.self_check_in_availability for exactly where the two rule sets differ).
+    Players use RegistrationSelfCheckInView; both share lifecycle.set_check_in."""
     permission_classes = [permissions.IsAuthenticated, IsTournamentStaffOrAdmin]
 
     def patch(self, request, pk):
         registration = get_object_or_404(Registration.objects.select_related('tournament'), pk=pk)
         self.check_object_permissions(request, registration.tournament)
 
-        # Once a bracket exists, the checked-in set at generation time is
-        # what eligible_participants()/seed_players() (brackets/services.py)
-        # were built from — and standings()/generate_next_swiss_round()
-        # re-derive *live* from whatever is currently checked_in, not a
-        # roster frozen at generation time. Toggling check-in after the fact
-        # either injects someone who never played earlier rounds into a
-        # later one, or silently drops someone with a completed result and
-        # no forfeit recorded. lifecycle.disqualify_registration is the
-        # correct way to remove a bracket-era participant — it forfeits
-        # their live match as part of the same transaction.
-        if hasattr(registration.tournament, 'bracket'):
-            raise ValidationError({
-                'detail': (
-                    'This tournament already has a bracket — check-in status can no longer be changed here. '
-                    'Use disqualification to remove a participant.'
-                ),
-            })
+        registration = lifecycle.set_check_in(
+            registration, request.user, checked_in=_requested_check_in_direction(request.data),
+        )
+        return Response(RegistrationSerializer(registration, context={'request': request}).data)
 
-        check_in = request.data.get('checked_in', True)
-        if isinstance(check_in, str):
-            check_in = check_in.strip().lower() not in ('false', '0', '')
 
-        if check_in:
-            if registration.checked_in:
-                raise ValidationError({'detail': 'This registration is already checked in.'})
-            # These three are terminal/negative statuses regardless of
-            # whether the tournament charges a fee — REJECTED was already
-            # guarded; DISQUALIFIED/CANCELLED previously weren't, so a
-            # disqualified player (already forfeited out of their bracket
-            # match) could be checked back in on any free tournament (the
-            # registration_fee > 0 gate below never even runs for one),
-            # re-entering eligible_participants()/seed_players() as if
-            # nothing had happened.
-            if registration.status in (
-                Registration.Status.REJECTED, Registration.Status.DISQUALIFIED, Registration.Status.CANCELLED,
-            ):
-                raise ValidationError({'detail': f'A {registration.status} registration cannot be checked in.'})
-            if registration.tournament.registration_fee > 0 and registration.status != Registration.Status.APPROVED:
-                raise ValidationError({'detail': 'This registration cannot be checked in until its payment is approved.'})
-            registration.checked_in = True
-            registration.checked_in_at = timezone.now()
-        else:
-            if not registration.checked_in:
-                raise ValidationError({'detail': 'This registration is not checked in.'})
-            registration.checked_in = False
-            registration.checked_in_at = None
+class RegistrationSelfCheckInView(APIView):
+    """A player checking *themselves* in (or undoing it) during the organizer's
+    check-in window, without the organizer having to do it by hand for every entrant.
 
-        registration.save(update_fields=['checked_in', 'checked_in_at'])
-        log_action(request.user, 'registration.checked_in' if check_in else 'registration.checked_out', registration)
+    Ownership, not IsTournamentStaffOrAdmin: the one person allowed here is the
+    registration's own player. For a team-based tournament that is the captain, who is
+    the user `Registration.player` holds (TeamRegisterView creates it) and the user the
+    bracket actually seeds — so the captain checks the team in as one act, exactly as
+    they registered it as one act. Team members have no separate check-in of their own
+    to perform, and giving them one would mean a roster could be half checked in.
+
+    Every rule about *whether* the check-in is allowed lives in
+    lifecycle.set_check_in/self_check_in_availability, not here."""
+    permission_classes = [permissions.IsAuthenticated]
+
+    def patch(self, request, pk):
+        registration = get_object_or_404(Registration.objects.select_related('tournament'), pk=pk)
+        if registration.player_id != request.user.pk:
+            # 404, not 403: a player probing other people's registration ids shouldn't
+            # be able to tell an existing one from a nonexistent one. Mirrors how
+            # core.views' dispute endpoints handle a non-stakeholder.
+            raise NotFound()
+
+        registration = lifecycle.set_check_in(
+            registration, request.user,
+            checked_in=_requested_check_in_direction(request.data), self_service=True,
+        )
         return Response(RegistrationSerializer(registration, context={'request': request}).data)

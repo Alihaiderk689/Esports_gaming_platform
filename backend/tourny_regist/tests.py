@@ -1800,3 +1800,253 @@ class RegistrationRulesAcknowledgementTests(LifecycleTestBase):
         self.client.force_authenticate(user=self.player)
         resp = self.client.post(f'/api/registrations/{registration_id}/acknowledge-rules/')
         self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+
+
+class SelfCheckInTests(LifecycleTestBase):
+    """A player checking themselves in during the organizer's check-in window —
+    RegistrationSelfCheckInView + lifecycle.set_check_in/self_check_in_availability.
+    The organizer's own endpoint is covered by TournamentRegistrationApiTests above;
+    what matters here is that self-service is strictly narrower than it."""
+
+    def setUp(self):
+        super().setUp()
+        self.other_player = User.objects.create_user(email='lc-other-player@example.com', password='StrongPass123')
+        now = timezone.now()
+        self.tournament = Tournament.objects.create(
+            name='Check-in Cup', game=self.game, organizer=self.organizer,
+            status=Tournament.Status.APPROVED, is_published=True,
+            starts_at=now + timedelta(hours=3),
+            check_in_start=now - timedelta(hours=1),
+            check_in_end=now + timedelta(hours=1),
+        )
+        self.registration = Registration.objects.create(tournament=self.tournament, player=self.player)
+
+    def _self_check_in(self, registration=None, checked_in=None, user=None):
+        self.client.force_authenticate(user=user or self.player)
+        payload = {} if checked_in is None else {'checked_in': checked_in}
+        return self.client.patch(
+            f'/api/registrations/{(registration or self.registration).pk}/self-check-in/', payload, format='json',
+        )
+
+    def test_player_can_check_themselves_in_inside_the_window(self):
+        resp = self._self_check_in()
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        self.assertTrue(resp.data['checked_in'])
+        self.registration.refresh_from_db()
+        self.assertTrue(self.registration.checked_in)
+        self.assertIsNotNone(self.registration.checked_in_at)
+        self.assertTrue(
+            AuditLog.objects.filter(action='registration.checked_in').exists(),
+            'a self check-in should still leave an audit trail',
+        )
+
+    def test_player_can_undo_their_own_check_in_inside_the_window(self):
+        self._self_check_in()
+        resp = self._self_check_in(checked_in=False)
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        self.registration.refresh_from_db()
+        self.assertFalse(self.registration.checked_in)
+        self.assertIsNone(self.registration.checked_in_at)
+
+    def test_cannot_check_in_before_the_window_opens(self):
+        now = timezone.now()
+        self.tournament.check_in_start = now + timedelta(hours=1)
+        self.tournament.check_in_end = now + timedelta(hours=2)
+        self.tournament.save(update_fields=['check_in_start', 'check_in_end'])
+
+        resp = self._self_check_in()
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+        self.registration.refresh_from_db()
+        self.assertFalse(self.registration.checked_in)
+
+    def test_cannot_check_in_after_the_window_closes(self):
+        now = timezone.now()
+        self.tournament.check_in_start = now - timedelta(hours=3)
+        self.tournament.check_in_end = now - timedelta(hours=2)
+        self.tournament.save(update_fields=['check_in_start', 'check_in_end'])
+
+        resp = self._self_check_in()
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_cannot_undo_a_check_in_after_the_window_closes(self):
+        # Undoing is governed by the same window as checking in — otherwise a player
+        # could quietly drop out of a field the organizer already considers settled.
+        self._self_check_in()
+        self.tournament.check_in_end = timezone.now() - timedelta(minutes=1)
+        self.tournament.save(update_fields=['check_in_end'])
+
+        resp = self._self_check_in(checked_in=False)
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+        self.registration.refresh_from_db()
+        self.assertTrue(self.registration.checked_in)
+
+    def test_no_window_configured_means_self_service_is_unavailable(self):
+        # Deliberate: an organizer who never set a window hasn't opted into
+        # self-service, and "no window" must not read as "open forever".
+        self.tournament.check_in_start = None
+        self.tournament.check_in_end = None
+        self.tournament.save(update_fields=['check_in_start', 'check_in_end'])
+
+        resp = self._self_check_in()
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # ...and the organizer's own endpoint is unaffected by that.
+        self.client.force_authenticate(user=self.organizer_user)
+        organizer_resp = self.client.patch(f'/api/registrations/{self.registration.pk}/check-in/')
+        self.assertEqual(organizer_resp.status_code, status.HTTP_200_OK)
+        self.registration.refresh_from_db()
+        self.assertTrue(self.registration.checked_in)
+
+    def test_only_one_bound_set_is_a_valid_open_ended_window(self):
+        self.tournament.check_in_start = timezone.now() - timedelta(hours=1)
+        self.tournament.check_in_end = None
+        self.tournament.save(update_fields=['check_in_start', 'check_in_end'])
+
+        resp = self._self_check_in()
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+
+    def test_cannot_check_in_someone_elses_registration(self):
+        other = Registration.objects.create(tournament=self.tournament, player=self.other_player)
+        resp = self._self_check_in(registration=other)
+        # 404, not 403 — a player probing registration ids shouldn't be able to tell
+        # an existing one from a nonexistent one.
+        self.assertEqual(resp.status_code, status.HTTP_404_NOT_FOUND)
+        other.refresh_from_db()
+        self.assertFalse(other.checked_in)
+
+    def test_organizer_cannot_use_the_self_service_endpoint_for_a_player(self):
+        resp = self._self_check_in(user=self.organizer_user)
+        self.assertEqual(resp.status_code, status.HTTP_404_NOT_FOUND)
+
+    def test_self_check_in_requires_authentication(self):
+        self.client.force_authenticate(user=None)
+        resp = self.client.patch(f'/api/registrations/{self.registration.pk}/self-check-in/')
+        self.assertEqual(resp.status_code, status.HTTP_401_UNAUTHORIZED)
+
+    def test_registration_awaiting_payment_review_cannot_self_check_in(self):
+        self.registration.status = Registration.Status.PENDING
+        self.registration.save(update_fields=['status'])
+
+        resp = self._self_check_in()
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_terminal_registration_statuses_cannot_self_check_in(self):
+        for terminal in (
+            Registration.Status.REJECTED, Registration.Status.CANCELLED, Registration.Status.DISQUALIFIED,
+        ):
+            with self.subTest(status=terminal):
+                Registration.objects.filter(pk=self.registration.pk).update(status=terminal, checked_in=False)
+                resp = self._self_check_in()
+                self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_cannot_self_check_in_once_a_bracket_exists(self):
+        from brackets.models import Bracket
+        Bracket.objects.create(tournament=self.tournament, format=Bracket.Format.SINGLE, total_rounds=1)
+
+        resp = self._self_check_in()
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+        self.registration.refresh_from_db()
+        self.assertFalse(self.registration.checked_in)
+
+    def test_cancelled_tournament_cannot_be_self_checked_into(self):
+        Tournament.objects.filter(pk=self.tournament.pk).update(status=Tournament.Status.CANCELLED)
+        resp = self._self_check_in()
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_checking_in_twice_is_rejected(self):
+        self._self_check_in()
+        resp = self._self_check_in()
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_team_captain_checks_the_team_in(self):
+        team_tournament = Tournament.objects.create(
+            name='Team Check-in Cup', game=self.game, organizer=self.organizer,
+            status=Tournament.Status.APPROVED, is_published=True, team_size=2,
+            starts_at=timezone.now() + timedelta(hours=3),
+            check_in_start=timezone.now() - timedelta(hours=1),
+            check_in_end=timezone.now() + timedelta(hours=1),
+        )
+        team = Team.objects.create(tournament=team_tournament, name='Alpha', captain=self.player)
+        TeamMembership.objects.create(team=team, player=self.player)
+        TeamMembership.objects.create(team=team, player=self.other_player)
+        registration = Registration.objects.create(
+            tournament=team_tournament, player=self.player, team=team,
+        )
+
+        # The captain is Registration.player and the user the bracket seeds, so they
+        # check the team in as one act.
+        resp = self._self_check_in(registration=registration)
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+
+        # A non-captain member has no check-in of their own to perform.
+        member_resp = self._self_check_in(registration=registration, user=self.other_player)
+        self.assertEqual(member_resp.status_code, status.HTTP_404_NOT_FOUND)
+
+    def test_serializer_exposes_the_affordance_only_to_the_registrations_own_player(self):
+        self.client.force_authenticate(user=self.player)
+        mine = self.client.get('/api/registrations/me/')
+        self.assertEqual(mine.status_code, status.HTTP_200_OK)
+        row = next(r for r in mine.data if r['id'] == self.registration.pk)
+        self.assertTrue(row['can_self_check_in'])
+        self.assertFalse(row['can_self_check_out'])
+        self.assertIsNone(row['self_check_in_blocked_reason'])
+
+        # The organizer's participant list renders the same serializer, but the
+        # question doesn't apply to them — and it must not cost a window/bracket
+        # lookup per row there either.
+        self.client.force_authenticate(user=self.organizer_user)
+        roster = self.client.get(f'/api/tournaments/{self.tournament.pk}/registrations/')
+        self.assertEqual(roster.status_code, status.HTTP_200_OK)
+        organizer_row = next(r for r in roster.data if r['id'] == self.registration.pk)
+        self.assertFalse(organizer_row['can_self_check_in'])
+        self.assertIsNone(organizer_row['self_check_in_blocked_reason'])
+
+    def test_serializer_reports_why_self_check_in_is_blocked(self):
+        self.tournament.check_in_start = timezone.now() + timedelta(hours=2)
+        self.tournament.save(update_fields=['check_in_start'])
+
+        self.client.force_authenticate(user=self.player)
+        mine = self.client.get('/api/registrations/me/')
+        row = next(r for r in mine.data if r['id'] == self.registration.pk)
+        self.assertFalse(row['can_self_check_in'])
+        self.assertIsNotNone(row['self_check_in_blocked_reason'])
+
+    def test_can_self_check_out_flips_once_checked_in(self):
+        self._self_check_in()
+        self.client.force_authenticate(user=self.player)
+        mine = self.client.get('/api/registrations/me/')
+        row = next(r for r in mine.data if r['id'] == self.registration.pk)
+        self.assertFalse(row['can_self_check_in'])
+        self.assertTrue(row['can_self_check_out'])
+
+
+class CheckInServiceInvariantTests(LifecycleTestBase):
+    """lifecycle.set_check_in called directly, with no view in between — the same
+    guarantee ServiceLayerInvariantTests makes for the cancel path: a future third
+    caller inherits these rules rather than having to re-implement them."""
+
+    def setUp(self):
+        super().setUp()
+        self.tournament = Tournament.objects.create(
+            name='Service Check-in Cup', game=self.game, organizer=self.organizer,
+            status=Tournament.Status.APPROVED, starts_at=timezone.now() + timedelta(hours=3),
+        )
+        self.registration = Registration.objects.create(tournament=self.tournament, player=self.player)
+
+    def test_service_refuses_self_service_check_in_with_no_window(self):
+        from rest_framework.exceptions import ValidationError as DRFValidationError
+        with self.assertRaises(DRFValidationError):
+            lifecycle.set_check_in(self.registration, self.player, checked_in=True, self_service=True)
+        self.registration.refresh_from_db()
+        self.assertFalse(self.registration.checked_in)
+
+    def test_service_allows_the_organizer_path_with_no_window(self):
+        updated = lifecycle.set_check_in(self.registration, self.organizer_user, checked_in=True)
+        self.assertTrue(updated.checked_in)
+
+    def test_service_refuses_once_a_bracket_exists_on_either_path(self):
+        from brackets.models import Bracket
+        from rest_framework.exceptions import ValidationError as DRFValidationError
+        Bracket.objects.create(tournament=self.tournament, format=Bracket.Format.SINGLE, total_rounds=1)
+        with self.assertRaises(DRFValidationError):
+            lifecycle.set_check_in(self.registration, self.organizer_user, checked_in=True)

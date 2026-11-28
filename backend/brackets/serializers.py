@@ -1,6 +1,6 @@
 from rest_framework import serializers
 
-from brackets.models import Bracket, Match
+from brackets.models import Bracket, Match, MatchResultReport
 from brackets.services import format_standings as compute_standings
 from brackets.services import group_stage_standings
 from tourny_regist.models import Team
@@ -139,6 +139,41 @@ class BracketSerializer(serializers.ModelSerializer):
 
 
 class MatchResultSerializer(serializers.Serializer):
+    winner = serializers.IntegerField()
+    score = serializers.CharField(required=False, allow_blank=True, max_length=50)
+
+    def validate_winner(self, value):
+        match = self.context['match']
+        valid_ids = {pid for pid in (match.player1_id, match.player2_id) if pid}
+        if value not in valid_ids:
+            raise serializers.ValidationError('Winner must be one of the two players in this match.')
+        return value
+
+
+class MatchResultReportSerializer(serializers.ModelSerializer):
+    """A single participant's self-reported claim. Read by the two players in the
+    match and by staff/the organizer only (see brackets.views.MatchResultReportView) —
+    not folded into MatchSerializer, which is public to any authenticated user once the
+    tournament is published and carries no request context to branch on."""
+    reported_by_name = serializers.SerializerMethodField()
+    reported_winner_name = serializers.SerializerMethodField()
+
+    class Meta:
+        model = MatchResultReport
+        fields = [
+            'id', 'match', 'reported_by', 'reported_by_name',
+            'reported_winner', 'reported_winner_name', 'score', 'created_at', 'updated_at',
+        ]
+        read_only_fields = fields
+
+    def get_reported_by_name(self, obj):
+        return display_name(obj.reported_by, obj.match.tournament)
+
+    def get_reported_winner_name(self, obj):
+        return display_name(obj.reported_winner, obj.match.tournament)
+
+
+class MatchResultReportCreateSerializer(serializers.Serializer):
     winner = serializers.IntegerField()
     score = serializers.CharField(required=False, allow_blank=True, max_length=50)
 

@@ -482,6 +482,9 @@ class RegistrationSerializer(serializers.ModelSerializer):
     team_name = serializers.SerializerMethodField()
     is_no_show = serializers.SerializerMethodField()
     rules_outdated = serializers.SerializerMethodField()
+    can_self_check_in = serializers.SerializerMethodField()
+    can_self_check_out = serializers.SerializerMethodField()
+    self_check_in_blocked_reason = serializers.SerializerMethodField()
 
     class Meta:
         model = Registration
@@ -491,6 +494,7 @@ class RegistrationSerializer(serializers.ModelSerializer):
             'cancellation_reason', 'cancelled_at', 'disqualification_reason', 'disqualified_at',
             'registered_at', 'checked_in', 'checked_in_at',
             'accepted_rules_version', 'rules_outdated',
+            'can_self_check_in', 'can_self_check_out', 'self_check_in_blocked_reason',
         ] + REGISTRATION_FORM_FIELDS
         # `seed` is read-only here by design — writes only ever go through
         # TournamentSeedingView, which bulk-updates it directly and is the
@@ -525,6 +529,48 @@ class RegistrationSerializer(serializers.ModelSerializer):
         if current is None:
             return False
         return obj.accepted_rules_version != current.version
+
+    # --- Self check-in affordance -------------------------------------------------
+    # These three exist so the frontend never re-derives the check-in window, the
+    # bracket-exists freeze or the status rules in JS. The one documented bug this
+    # feature's affordance has ever had was exactly that kind of drift (see
+    # src/lib/registrationStatus.js's header), so the server answers instead and the
+    # client only renders the answer.
+    #
+    # Computed only for the registration's own player: nobody else can self check in,
+    # and the organizer's registration list renders this serializer once per row —
+    # evaluating the window + a bracket lookup for every row would add a query per
+    # participant to the most-loaded management page for no one's benefit.
+
+    def _self_check_in_availability(self, obj):
+        request = self.context.get('request')
+        if request is None or not request.user.is_authenticated or obj.player_id != request.user.pk:
+            return None
+        from tourny_regist.lifecycle import self_check_in_availability
+        return self_check_in_availability(obj)
+
+    def get_can_self_check_in(self, obj):
+        availability = self._self_check_in_availability(obj)
+        if availability is None:
+            return False
+        return availability[0] and not obj.checked_in
+
+    def get_can_self_check_out(self, obj):
+        """Undoing one's own check-in is governed by the same window as making it —
+        open until the window shuts, never after (see self_check_in_availability)."""
+        availability = self._self_check_in_availability(obj)
+        if availability is None:
+            return False
+        return availability[0] and obj.checked_in
+
+    def get_self_check_in_blocked_reason(self, obj):
+        """The player-facing sentence explaining why neither of the above is True.
+        Null when self check-in is available, and for anyone who isn't this
+        registration's own player (for whom the question doesn't arise)."""
+        availability = self._self_check_in_availability(obj)
+        if availability is None:
+            return None
+        return availability[1]
 
 
 class RegistrationCreateSerializer(serializers.ModelSerializer):

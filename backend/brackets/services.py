@@ -6,7 +6,7 @@ from django.db.models import Q
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 
-from brackets.models import Bracket, Match
+from brackets.models import Bracket, Match, MatchResultReport
 from tourny_regist.models import Tournament
 
 #: How many real games the 3-game-guarantee format promises every entrant.
@@ -1661,6 +1661,204 @@ def forfeit_match(match, actor, forfeiting_player, reason):
     match.is_forfeit = True
     match.forfeited_by_id = forfeiting_id
     return match
+
+
+class ReportOutcome:
+    """What `report_match_result` did with a participant's claim."""
+    #: Stored; the opponent hasn't reported yet, so the match stays READY.
+    AWAITING_OPPONENT = 'awaiting_opponent'
+    #: Both players named the same winner — the match was completed normally.
+    CONFIRMED = 'confirmed'
+    #: The two claims disagree — a Dispute was filed and the match stays READY.
+    CONFLICT = 'conflict'
+
+
+def _report_label(user):
+    """A participant's name for a dispute description. Never falls back to the email
+    address: the description is read by the opposing player as well as staff, and
+    `brackets.serializers.display_name` avoids leaking PII the same way."""
+    if user is None:
+        return 'an unknown player'
+    name = f'{user.first_name} {user.last_name}'.strip()
+    return name or f'Player #{user.pk}'
+
+
+def _active_participant_block_reason(tournament, player, *, is_reporter):
+    """Why `player` can't figure in a self-reported result, or None if they can.
+
+    A player's registration can turn DISQUALIFIED or CANCELLED while a later match of
+    theirs is already READY — disqualification only auto-forfeits the one match they
+    were live in at the time (see disqualify_player_from_bracket) — so this is a
+    reachable state, not a defensive formality."""
+    from tourny_regist.models import Registration
+
+    registration = Registration.objects.filter(tournament=tournament, player=player).first()
+    if registration is None:
+        # Reachable only if a registration were removed while its player still stood in
+        # a bracket slot. Hard-deleting one is blocked once a bracket exists, so this is
+        # a backstop: refuse rather than let the bracket advance off a non-participant.
+        return (
+            'You are no longer a registered participant in this tournament.' if is_reporter
+            else 'That player is no longer a registered participant in this tournament.'
+        )
+    if registration.status in (Registration.Status.DISQUALIFIED, Registration.Status.CANCELLED):
+        return (
+            f'Your registration is {registration.status}, so you can no longer report results.' if is_reporter
+            else f'That player’s registration is {registration.status} and cannot be reported as the winner. '
+                 'The organizer needs to settle this match.'
+        )
+    return None
+
+
+@transaction.atomic
+def report_match_result(match, reporter, reported_winner, score=''):
+    """A participant's own claim about who won their match, as the self-service
+    counterpart to the organizer-only `MatchResultView`/`complete_match` path.
+
+    Returns `(outcome, report, opponent_report, dispute)` where `outcome` is a
+    `ReportOutcome` value, `opponent_report` is the other player's claim (None if they
+    haven't filed one) and `dispute` is set only for `CONFLICT`.
+
+    Three outcomes, and nothing in between:
+      - the opponent hasn't reported -> store the claim, match stays READY;
+      - the opponent reported the same winner -> complete the match through
+        `complete_match`, so advancement, locking and champion finalisation are the
+        exact same code path an organizer-entered result takes;
+      - the opponent reported the *other* winner -> file a Dispute against this match
+        and leave the result alone. Players cannot settle a contested match between
+        themselves, by design: the organizer rules on it with both claims in front of
+        them (`MatchResultView`, `override_match_result` and `forfeit_match` all remain
+        available and are unaffected by anything stored here).
+
+    Once two claims disagree the match is frozen to further self-reporting — including
+    the reporter correcting their own claim to match. Otherwise the loser of a dispute
+    could quietly 'resolve' it by capitulating after the organizer had already started
+    ruling, and a dispute would exist whose subject had silently changed underneath it.
+    A player may freely correct their own claim up until their opponent files one.
+
+    Lock order: Tournament then Match, per the LOCK ORDER note at the top of this
+    module — taken here before any read, so the status checks below cannot be overtaken
+    by a concurrent organizer submission, and `complete_match` re-locking the same rows
+    inside is a no-op. Two opponents reporting simultaneously therefore serialize: one
+    stores the first claim, the other compares against it."""
+    tournament = _lock_tournament(match.tournament_id)
+    locked = Match.objects.select_for_update().get(pk=match.pk)
+
+    # Only the terminal-negative states are refused, not "anything but APPROVED": a
+    # bracket can legitimately be running on a tournament that isn't APPROVED (nothing
+    # in generation requires it, and the existing tests generate brackets on PENDING
+    # ones), so demanding APPROVED here would strand those players with no way to
+    # report a match they actually played.
+    if tournament.status in (Tournament.Status.CANCELLED, Tournament.Status.REJECTED):
+        raise ValidationError({'detail': f'This tournament is {tournament.status} — results can no longer be reported.'})
+
+    reporter_id = reporter.pk if reporter is not None else None
+    if reporter_id is None or reporter_id not in (locked.player1_id, locked.player2_id):
+        # The view checks this too; re-checked under the lock because a slot can be
+        # rewritten (a reset, an override retracting a player) between the two.
+        raise ValidationError({'detail': 'You are not a player in this match.'})
+
+    if locked.status == Match.Status.COMPLETED:
+        raise ValidationError({'detail': 'This match already has a result.'})
+    if locked.status != Match.Status.READY:
+        raise ValidationError({'detail': 'This match is not ready to be played yet.'})
+    if locked.player1_id is None or locked.player2_id is None:
+        # A bye auto-completes at generation time, so a READY one-sided match is a
+        # bracket anomaly rather than a game anyone played. Same rule as MatchResultView.
+        raise ValidationError({'detail': 'A bye advances automatically and has no result to report.'})
+
+    reported_winner_id = reported_winner.pk if reported_winner is not None else None
+    if reported_winner_id not in (locked.player1_id, locked.player2_id):
+        raise ValidationError({'winner': 'The winner must be one of the two players in this match.'})
+
+    blocked = _active_participant_block_reason(tournament, reporter, is_reporter=True)
+    if blocked:
+        raise ValidationError({'detail': blocked})
+    if reported_winner_id != reporter_id:
+        blocked = _active_participant_block_reason(tournament, reported_winner, is_reporter=False)
+        if blocked:
+            raise ValidationError({'winner': blocked})
+
+    opponent_id = locked.player2_id if locked.player1_id == reporter_id else locked.player1_id
+    existing = {
+        report.reported_by_id: report
+        for report in MatchResultReport.objects.filter(
+            match=locked, reported_by_id__in=(reporter_id, opponent_id),
+        ).select_related('reported_by', 'reported_winner')
+    }
+    own, opponent_report = existing.get(reporter_id), existing.get(opponent_id)
+
+    if (
+        own is not None and opponent_report is not None
+        and own.reported_winner_id != opponent_report.reported_winner_id
+    ):
+        raise ValidationError({
+            'detail': (
+                'This match is already under review because the two reports disagree. '
+                'The organizer will decide the result.'
+            ),
+        })
+
+    report, _ = MatchResultReport.objects.update_or_create(
+        match=locked, reported_by=reporter,
+        defaults={'reported_winner': reported_winner, 'score': score or ''},
+    )
+
+    from core.audit import log_action
+
+    if opponent_report is None:
+        log_action(
+            reporter, 'match.result_reported', tournament,
+            match_id=locked.pk, reported_winner_id=reported_winner_id, outcome=ReportOutcome.AWAITING_OPPONENT,
+        )
+        return ReportOutcome.AWAITING_OPPONENT, report, None, None
+
+    if opponent_report.reported_winner_id == reported_winner_id:
+        # Prefer this reporter's score, falling back to the opponent's, so a confirming
+        # report that omits the score doesn't blank out one that was already given.
+        # Only the *winner* has to match for confirmation — scores are free text and
+        # two players writing "2-1" and "2 - 1" have not actually disagreed.
+        complete_match(locked, reported_winner, score or opponent_report.score or '')
+        log_action(
+            reporter, 'match.result_reported', tournament,
+            match_id=locked.pk, reported_winner_id=reported_winner_id, outcome=ReportOutcome.CONFIRMED,
+        )
+        finalize_tournament_champion(tournament)
+        match.winner_id = reported_winner_id
+        match.status = Match.Status.COMPLETED
+        return ReportOutcome.CONFIRMED, report, opponent_report, None
+
+    from django.contrib.contenttypes.models import ContentType
+
+    from core.models import Dispute
+
+    dispute = Dispute.objects.create(
+        # filed_by is this reporter rather than null: whose submission raised the
+        # objection is a real fact, it keeps the dispute visible to them through the
+        # existing self-service paths (DisputeMineView, and _is_dispute_stakeholder,
+        # which only admits the filer and whoever can manage it), and it avoids a null
+        # filer that DisputeSerializer would simply omit from its payload. The
+        # description states both claims so nobody reads it as a one-sided complaint.
+        filed_by=reporter,
+        content_type=ContentType.objects.get_for_model(Match),
+        object_id=locked.pk,
+        description=(
+            f'Conflicting self-reported results for round {locked.round_number} '
+            f'match #{locked.position}. '
+            f'{_report_label(opponent_report.reported_by)} reported '
+            f'{_report_label(opponent_report.reported_winner)} as the winner'
+            f'{f" ({opponent_report.score})" if opponent_report.score else ""}; '
+            f'{_report_label(reporter)} reported {_report_label(reported_winner)} as the winner'
+            f'{f" ({score})" if score else ""}. '
+            'Filed automatically so an organizer can decide the result.'
+        ),
+    )
+    log_action(
+        reporter, 'match.result_reported', tournament,
+        match_id=locked.pk, reported_winner_id=reported_winner_id,
+        outcome=ReportOutcome.CONFLICT, dispute_id=dispute.pk,
+    )
+    return ReportOutcome.CONFLICT, report, opponent_report, dispute
 
 
 def disqualify_player_from_bracket(tournament, player, actor, reason):

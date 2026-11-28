@@ -58,6 +58,112 @@ function MatchResultForm({ match, onSubmitResult }) {
   );
 }
 
+// Self-reported results reach MatchCard through context rather than as props: the
+// card is rendered from five different places in this file (RoundsRow, the three
+// elimination sections, the group sections) and threading two more props through
+// every one of them would be noise. Whether the panel renders at all is MatchCard's
+// decision (participants in a live match, never the organizer, who submits results
+// authoritatively instead).
+const MatchReportsContext = React.createContext(null);
+
+function ParticipantReportPanel({ match, currentUserId }) {
+  const ctx = React.useContext(MatchReportsContext);
+  const [winner, setWinner] = useState("");
+  const [score, setScore] = useState("");
+  const [editing, setEditing] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+
+  if (!ctx) return null;
+
+  const reports = ctx.reportsByMatch[match.id] || [];
+  const mine = reports.find((r) => r.reported_by === currentUserId) || null;
+  const theirs = reports.find((r) => r.reported_by !== currentUserId) || null;
+  // The backend freezes a contested match to further reports and opens a dispute for
+  // the organizer (services.report_match_result) — so this is a dead end here, by design.
+  const contested = mine && theirs && mine.reported_winner !== theirs.reported_winner;
+
+  const nameFor = (id) => (match.player1 === id ? match.player1_email : match.player2_email) || "that player";
+
+  const submit = async (e) => {
+    e.preventDefault();
+    if (!winner) return;
+    setSaving(true);
+    setError("");
+    try {
+      await ctx.onReport(match.id, { winner: Number(winner), score });
+      setEditing(false);
+      setScore("");
+    } catch (err) {
+      setError(err.message || "Could not report this result.");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  if (contested) {
+    return (
+      <div className="mt-2 pt-2 border-t border-border/40" onClick={(e) => e.stopPropagation()}>
+        <p className="text-[10px] text-destructive leading-snug">
+          Your reports disagree. The organizer will decide this result.
+        </p>
+      </div>
+    );
+  }
+
+  if (mine && !editing) {
+    return (
+      <div className="mt-2 pt-2 border-t border-border/40 space-y-1" onClick={(e) => e.stopPropagation()}>
+        <p className="text-[10px] text-muted-foreground leading-snug">
+          You reported <span className="font-semibold">{nameFor(mine.reported_winner)}</span> as the winner.
+          Waiting for your opponent to confirm.
+        </p>
+        <button
+          onClick={() => { setEditing(true); setWinner(String(mine.reported_winner)); setScore(mine.score || ""); }}
+          className="text-[10px] text-primary hover:underline"
+        >
+          Change my report
+        </button>
+      </div>
+    );
+  }
+
+  return (
+    <form onSubmit={submit} className="mt-2 pt-2 border-t border-border/40 space-y-1.5" onClick={(e) => e.stopPropagation()}>
+      {theirs && (
+        <p className="text-[10px] text-muted-foreground leading-snug">
+          Your opponent reported <span className="font-semibold">{nameFor(theirs.reported_winner)}</span> as the winner.
+          Agree to confirm the result.
+        </p>
+      )}
+      <select
+        value={winner}
+        onChange={(e) => setWinner(e.target.value)}
+        className="w-full text-[11px] px-2 py-1 rounded-lg bg-muted/40 border border-border outline-none focus:border-primary"
+      >
+        <option value="">Who won?</option>
+        <option value={match.player1}>{match.player1_email}</option>
+        <option value={match.player2}>{match.player2_email}</option>
+      </select>
+      <input
+        value={score}
+        onChange={(e) => setScore(e.target.value)}
+        placeholder="Score (optional)"
+        maxLength={50}
+        className="w-full text-[11px] px-2 py-1 rounded-lg bg-muted/40 border border-border outline-none focus:border-primary"
+      />
+      {error && <p className="text-[10px] text-destructive">{error}</p>}
+      <button
+        type="submit"
+        disabled={saving || !winner}
+        className="w-full text-[11px] py-1 rounded-lg bg-primary text-primary-foreground font-heading font-semibold disabled:opacity-50"
+      >
+        {saving ? "Reporting…" : mine ? "Update my report" : "Report Result"}
+      </button>
+    </form>
+  );
+}
+
 function MatchManagePanel({ match, actions }) {
   const [open, setOpen] = useState(false);
   const [tab, setTab] = useState(null);
@@ -330,6 +436,9 @@ function MatchCard({ match, canManage, matchActions, currentUserId }) {
       )}
       {canSubmit && <MatchResultForm match={match} onSubmitResult={matchActions.onSubmitResult} />}
       {canManage && <MatchManagePanel match={match} actions={matchActions} />}
+      {!canManage && isParticipant && !done && match.player1 && match.player2 && match.status === "ready" && (
+        <ParticipantReportPanel match={match} currentUserId={currentUserId} />
+      )}
       {!canManage && isParticipant && done && <MatchDisputeButton matchId={match.id} />}
     </div>
   );
@@ -643,6 +752,18 @@ export default function BracketPage() {
   const [previewError, setPreviewError] = useState("");
   const [showSeeding, setShowSeeding] = useState(false);
 
+  // Self-reported results for this tournament, fetched once for the whole bracket
+  // rather than per match. Scoped server-side: a participant gets their own matches'
+  // reports, staff/the organizer get all of them, a spectator gets an empty list.
+  const [resultReports, setResultReports] = useState([]);
+
+  const loadResultReports = () => {
+    api
+      .get(`/api/tournaments/${id}/result-reports/`)
+      .then(setResultReports)
+      .catch(() => setResultReports([]));
+  };
+
   const loadBracket = () => {
     setBracketState("loading");
     api
@@ -650,6 +771,7 @@ export default function BracketPage() {
       .then((b) => {
         setBracket(b);
         setBracketState("ready");
+        loadResultReports();
       })
       .catch((e) => {
         if (e.status === 404) setBracketState("none");
@@ -666,6 +788,14 @@ export default function BracketPage() {
     loadBracket();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id]);
+
+  const reportsByMatch = React.useMemo(() => {
+    const byMatch = {};
+    for (const report of resultReports) {
+      (byMatch[report.match] = byMatch[report.match] || []).push(report);
+    }
+    return byMatch;
+  }, [resultReports]);
 
   const previewMatchups = async () => {
     setPreviewLoading(true);
@@ -744,6 +874,14 @@ export default function BracketPage() {
     loadBracket();
   };
 
+  const reportMatchResult = async (matchId, payload) => {
+    const result = await api.post(`/api/matches/${matchId}/report/`, payload);
+    // Reload both: an agreeing pair of reports completes the match (and can advance
+    // the winner or decide the champion), so the bracket itself may have changed.
+    loadBracket();
+    return result;
+  };
+
   const matchActions = {
     onSubmitResult: submitMatchResult,
     onForfeit: forfeitMatch,
@@ -798,6 +936,7 @@ export default function BracketPage() {
   }
 
   return (
+    <MatchReportsContext.Provider value={{ reportsByMatch, onReport: reportMatchResult }}>
     <div className="max-w-6xl mx-auto px-4 sm:px-6 py-10 sm:py-14">
       <div className="flex items-center justify-between gap-4 mb-6">
         <Link to={`/tournaments/${id}`} state={backToTournamentState} className="inline-flex items-center gap-1.5 text-sm text-muted-foreground hover:text-primary">
@@ -1035,5 +1174,6 @@ export default function BracketPage() {
         />
       )}
     </div>
+    </MatchReportsContext.Provider>
   );
 }
